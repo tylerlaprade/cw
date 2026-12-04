@@ -1,0 +1,431 @@
+use crate::cli::Outcome;
+use crate::config::Config;
+use crate::git::{Repo, changes, fetch, has_commit, is_ancestor, run_in};
+use crate::procs::CwdTable;
+use crate::slug::slugify;
+use crate::{index, warm};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const META_FILE: &str = "cw.json";
+const BRANCH_PREFIX: &str = "cw/";
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Meta {
+    pub name: String,
+    pub slug: String,
+    pub number: u32,
+    pub base: String,
+    pub land_error: Option<LandError>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct LandError {
+    pub step: LandStep,
+    pub message: String,
+    pub at: u64,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LandStep {
+    Rebase,
+    Gate,
+    Push,
+}
+
+impl LandStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rebase => "rebase",
+            Self::Gate => "gate",
+            Self::Push => "push",
+        }
+    }
+}
+
+pub struct Workspace {
+    pub folder: PathBuf,
+    pub git_dir: PathBuf,
+    pub meta: Meta,
+}
+
+impl Workspace {
+    pub fn branch(&self) -> String {
+        format!("{BRANCH_PREFIX}{}", self.meta.slug)
+    }
+
+    pub fn upstream(&self) -> String {
+        format!("origin/{}", self.meta.base)
+    }
+
+    pub fn record_land_error(&mut self, step: LandStep, message: &str) -> Result<()> {
+        self.meta.land_error = Some(LandError {
+            step,
+            message: message.to_string(),
+            at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+        });
+        write_meta(&self.git_dir, &self.meta)
+    }
+
+    pub fn clear_land_error(&mut self) -> Result<()> {
+        if self.meta.land_error.take().is_some() {
+            write_meta(&self.git_dir, &self.meta)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
+pub struct Made {
+    pub path: PathBuf,
+    pub name: String,
+    pub number: u32,
+    pub branch: String,
+    pub created: bool,
+}
+
+impl Made {
+    fn of(workspace: &Workspace, created: bool) -> Self {
+        Self {
+            path: workspace.folder.clone(),
+            name: workspace.meta.name.clone(),
+            number: workspace.meta.number,
+            branch: workspace.branch(),
+            created,
+        }
+    }
+}
+
+fn read_meta(git_dir: &Path) -> Result<Option<Meta>> {
+    let path = git_dir.join(META_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => Ok(Some(
+            serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?,
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn write_meta(git_dir: &Path, meta: &Meta) -> Result<()> {
+    let staged = git_dir.join(format!("{META_FILE}.new"));
+    std::fs::write(&staged, serde_json::to_string_pretty(meta)?)?;
+    std::fs::rename(&staged, git_dir.join(META_FILE))?;
+    Ok(())
+}
+
+pub fn current(repo: &Repo) -> Result<Option<Workspace>> {
+    Ok(read_meta(&repo.git_dir)?.map(|meta| Workspace {
+        folder: repo.top.clone(),
+        git_dir: repo.git_dir.clone(),
+        meta,
+    }))
+}
+
+pub fn all(repo: &Repo) -> Result<Vec<Workspace>> {
+    let Ok(entries) = std::fs::read_dir(repo.common_dir.join("worktrees")) else {
+        return Ok(Vec::new());
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let git_dir = entry.path();
+        let Some(meta) = read_meta(&git_dir)? else {
+            continue;
+        };
+        let Ok(pointer) = std::fs::read_to_string(git_dir.join("gitdir")) else {
+            continue;
+        };
+        let Some(folder) = Path::new(pointer.trim_end()).parent() else {
+            continue;
+        };
+        if folder.is_dir() {
+            found.push(Workspace {
+                folder: folder.to_path_buf(),
+                git_dir,
+                meta,
+            });
+        }
+    }
+    found.sort_by_key(|workspace| workspace.meta.number);
+    Ok(found)
+}
+
+pub fn targets(repo: &Repo, names: &[String]) -> Result<Vec<Workspace>> {
+    if names.is_empty() {
+        return current(repo)?
+            .map(|workspace| vec![workspace])
+            .context("not inside a cw workspace; name the workspaces to remove");
+    }
+    let mut workspaces = all(repo)?;
+    let mut chosen = Vec::new();
+    for name in names {
+        let slug = slugify(name);
+        let position = workspaces
+            .iter()
+            .position(|workspace| workspace.meta.slug == slug)
+            .with_context(|| format!("no workspace named {name}"))?;
+        chosen.push(workspaces.swap_remove(position));
+    }
+    Ok(chosen)
+}
+
+pub fn folder_for(repo: &Repo, slug: &str) -> Result<PathBuf> {
+    let parent = repo
+        .hub
+        .parent()
+        .context("the main checkout has no parent folder")?;
+    let stem = repo
+        .hub
+        .file_name()
+        .context("the main checkout has no folder name")?
+        .to_string_lossy();
+    Ok(parent.join(format!("{stem}-{slug}")))
+}
+
+pub fn new(repo: &Repo, config: &Config, name: &str) -> Result<Made> {
+    let slug = slugify(name);
+    if slug.is_empty() {
+        bail!("{name:?} has no letters or digits to name a workspace with");
+    }
+    let folder = folder_for(repo, &slug)?;
+    let lock = File::create(repo.common_dir.join("cw.lock"))?;
+    lock.lock().context("locking the repository for cw new")?;
+    if let Some(existing) = all(repo)?
+        .into_iter()
+        .find(|workspace| workspace.folder == folder)
+    {
+        return Ok(Made::of(&existing, false));
+    }
+    if folder.exists() {
+        bail!("{} exists and is not a cw workspace", folder.display());
+    }
+    let base = config.base_branch(repo)?;
+    if let Err(error) = fetch(&repo.hub, &base) {
+        eprintln!(
+            "cw: working from the last fetched origin/{base}, since fetching failed: {error:#}"
+        );
+    }
+    let number = free_number(repo, config, &folder)?;
+    let branch = format!("{BRANCH_PREFIX}{slug}");
+    add_worktree(repo, &folder, &branch, &format!("origin/{base}"))?;
+    let git_dir = PathBuf::from(run_in(
+        &folder,
+        &["rev-parse", "--path-format=absolute", "--git-dir"],
+    )?);
+    let meta = Meta {
+        name: name.to_string(),
+        slug,
+        number,
+        base,
+        land_error: None,
+    };
+    write_meta(&git_dir, &meta)?;
+    let workspace = Workspace {
+        folder,
+        git_dir,
+        meta,
+    };
+    let cloned = warm::clone_paths(&repo.hub, &workspace.folder, &config.warm.clone)?;
+    if !cloned.is_empty() {
+        eprintln!("cw: cloned {} from the main checkout", cloned.join(", "));
+    }
+    copy_env_files(&repo.hub, &workspace.folder, config)?;
+    inject_env_lines(&workspace, config)?;
+    allow_direnv(&workspace.folder);
+    index::record(
+        &workspace.folder,
+        index::Entry {
+            hub: repo.hub.clone(),
+            name: name.to_string(),
+            number,
+        },
+    )?;
+    Ok(Made::of(&workspace, true))
+}
+
+fn free_number(repo: &Repo, config: &Config, folder: &Path) -> Result<u32> {
+    let taken: BTreeSet<u32> = all(repo)?
+        .iter()
+        .map(|workspace| workspace.meta.number)
+        .collect();
+    let max = config.max_count();
+    let usable = |number: &u32| (1..=max).contains(number) && !taken.contains(number);
+    index::lookup(folder)?
+        .map(|entry| entry.number)
+        .filter(usable)
+        .or_else(|| (1..=max).find(usable))
+        .with_context(|| {
+            format!("all {max} workspace numbers are taken; remove a workspace or raise [workspace] max_count")
+        })
+}
+
+fn add_worktree(repo: &Repo, folder: &Path, branch: &str, upstream: &str) -> Result<()> {
+    let folder_arg = folder.to_string_lossy();
+    let branch_ref = format!("refs/heads/{branch}");
+    if has_commit(&repo.hub, &branch_ref)? && !is_ancestor(&repo.hub, &branch_ref, upstream)? {
+        eprintln!(
+            "cw: {branch} still holds commits that never landed; the workspace starts from them"
+        );
+        repo.hub_git(&["worktree", "add", "--quiet", &folder_arg, branch])?;
+    } else {
+        repo.hub_git(&[
+            "worktree",
+            "add",
+            "--quiet",
+            "--no-track",
+            "-B",
+            branch,
+            &folder_arg,
+            upstream,
+        ])?;
+    }
+    Ok(())
+}
+
+fn env_files(hub: &Path, config: &Config) -> Vec<String> {
+    if !config.env.copy.is_empty() {
+        return config.env.copy.clone();
+    }
+    let mut files: Vec<String> = [".env", ".env.local", ".claude/settings.local.json"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if let Ok(entries) = std::fs::read_dir(hub) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if entry.path().is_dir() && !name.starts_with('.') {
+                files.push(format!("{name}/.env"));
+                files.push(format!("{name}/.env.local"));
+            }
+        }
+    }
+    files
+}
+
+fn copy_env_files(hub: &Path, folder: &Path, config: &Config) -> Result<()> {
+    for relative in env_files(hub, config) {
+        let source = hub.join(&relative);
+        let destination = folder.join(&relative);
+        if !source.is_file() || destination.exists() {
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&source, &destination)
+            .with_context(|| format!("copying {} into the workspace", source.display()))?;
+    }
+    Ok(())
+}
+
+fn inject_env_lines(workspace: &Workspace, config: &Config) -> Result<()> {
+    for inject in &config.env.inject {
+        let path = workspace.folder.join(&inject.file);
+        let line = inject
+            .line
+            .replace("{n}", &workspace.meta.number.to_string())
+            .replace("{name}", &workspace.meta.name)
+            .replace("{slug}", &workspace.meta.slug);
+        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+        if text.lines().any(|existing| existing == line) {
+            continue;
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&line);
+        text.push('\n');
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn allow_direnv(folder: &Path) {
+    let envrc = folder.join(".envrc");
+    if !envrc.is_file() {
+        return;
+    }
+    match std::process::Command::new("direnv")
+        .arg("allow")
+        .arg(&envrc)
+        .output()
+    {
+        Ok(output) if output.status.success() => {}
+        Ok(output) => eprintln!(
+            "cw: direnv allow failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!("cw: direnv allow failed: {error}"),
+    }
+}
+
+pub enum Verdict {
+    Removable,
+    Keep(String),
+}
+
+pub fn verdict(workspace: &Workspace, table: &CwdTable) -> Result<Verdict> {
+    let edits = changes(&workspace.folder)?;
+    if !edits.is_empty() {
+        let files: Vec<&str> = edits.all().map(String::as_str).take(5).collect();
+        return Ok(Verdict::Keep(format!(
+            "uncommitted edits in {}",
+            files.join(", ")
+        )));
+    }
+    let unlanded = unlanded_count(workspace)?;
+    if unlanded > 0 {
+        return Ok(Verdict::Keep(format!(
+            "{unlanded} commit(s) not on {}",
+            workspace.upstream()
+        )));
+    }
+    let occupants = table.occupants(&workspace.folder);
+    if !occupants.is_empty() {
+        let who: Vec<String> = occupants
+            .iter()
+            .map(|occupant| format!("{} (pid {})", occupant.command, occupant.pid))
+            .collect();
+        return Ok(Verdict::Keep(format!("in use by {}", who.join(", "))));
+    }
+    Ok(Verdict::Removable)
+}
+
+pub fn unlanded_count(workspace: &Workspace) -> Result<usize> {
+    let range = format!("{}..HEAD", workspace.upstream());
+    Ok(run_in(&workspace.folder, &["rev-list", "--count", &range])?
+        .parse()
+        .unwrap_or(0))
+}
+
+pub fn remove(repo: &Repo, workspaces: &[Workspace], dry_run: bool) -> Result<Outcome> {
+    let table = CwdTable::read()?;
+    let mut outcome = Outcome::Done;
+    for workspace in workspaces {
+        let folder = workspace.folder.display();
+        match verdict(workspace, &table)? {
+            Verdict::Keep(reason) => {
+                println!("kept {folder}: {reason}");
+                outcome = Outcome::Kept;
+            }
+            Verdict::Removable if dry_run => println!("would remove {folder}"),
+            Verdict::Removable => {
+                remove_worktree(repo, workspace)?;
+                println!("removed {folder}");
+            }
+        }
+    }
+    Ok(outcome)
+}
+
+fn remove_worktree(repo: &Repo, workspace: &Workspace) -> Result<()> {
+    repo.hub_git(&["worktree", "remove", &workspace.folder.to_string_lossy()])?;
+    repo.hub_git(&["branch", "--quiet", "-D", &workspace.branch()])?;
+    Ok(())
+}

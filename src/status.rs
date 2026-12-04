@@ -1,0 +1,153 @@
+use crate::git::{Repo, changes, run_in};
+use crate::index;
+use crate::workspace::{self, LandError, Workspace};
+use anyhow::Result;
+use serde::Serialize;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+#[derive(Serialize)]
+pub struct Report {
+    workspace: bool,
+    hub: Option<PathBuf>,
+    name: Option<String>,
+    path: Option<PathBuf>,
+    number: Option<u32>,
+    base: Option<String>,
+    unlanded: Vec<CommitLine>,
+    dirty: Vec<String>,
+    untracked: Vec<String>,
+    behind: u32,
+    land_error: Option<LandError>,
+}
+
+#[derive(Serialize)]
+struct CommitLine {
+    sha: String,
+    subject: String,
+}
+
+impl Report {
+    fn outside() -> Self {
+        Self {
+            workspace: false,
+            hub: None,
+            name: None,
+            path: None,
+            number: None,
+            base: None,
+            unlanded: Vec::new(),
+            dirty: Vec::new(),
+            untracked: Vec::new(),
+            behind: 0,
+            land_error: None,
+        }
+    }
+
+    fn of(hub: &Path, workspace: &Workspace) -> Result<Self> {
+        let upstream = workspace.upstream();
+        let log = run_in(
+            &workspace.folder,
+            &["log", "--format=%H%x1f%s", &format!("{upstream}..HEAD")],
+        )?;
+        let unlanded = log
+            .lines()
+            .filter_map(|line| line.split_once('\u{1f}'))
+            .map(|(sha, subject)| CommitLine {
+                sha: sha.to_string(),
+                subject: subject.to_string(),
+            })
+            .collect();
+        let behind = run_in(
+            &workspace.folder,
+            &["rev-list", "--count", &format!("HEAD..{upstream}")],
+        )?
+        .parse()
+        .unwrap_or(0);
+        let edits = changes(&workspace.folder)?;
+        Ok(Self {
+            workspace: true,
+            hub: Some(hub.to_path_buf()),
+            name: Some(workspace.meta.name.clone()),
+            path: Some(workspace.folder.clone()),
+            number: Some(workspace.meta.number),
+            base: Some(workspace.meta.base.clone()),
+            unlanded,
+            dirty: edits.tracked,
+            untracked: edits.untracked,
+            behind,
+            land_error: workspace.meta.land_error.clone(),
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        let mut text = String::new();
+        let (Some(name), Some(path)) = (&self.name, &self.path) else {
+            return "not inside a cw workspace\n".to_string();
+        };
+        let _ = writeln!(text, "{name} at {}", path.display());
+        let _ = writeln!(
+            text,
+            "  {} unlanded commit(s), {} behind origin/{}",
+            self.unlanded.len(),
+            self.behind,
+            self.base.as_deref().unwrap_or("?")
+        );
+        for commit in &self.unlanded {
+            let _ = writeln!(
+                text,
+                "    {} {}",
+                &commit.sha[..12.min(commit.sha.len())],
+                commit.subject
+            );
+        }
+        if !self.dirty.is_empty() || !self.untracked.is_empty() {
+            let _ = writeln!(
+                text,
+                "  uncommitted: {}",
+                self.dirty
+                    .iter()
+                    .chain(&self.untracked)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
+        if let Some(error) = &self.land_error {
+            let _ = writeln!(
+                text,
+                "  last land failed at {}: {}",
+                error.step.label(),
+                error.message
+            );
+        }
+        text
+    }
+}
+
+pub fn here(start: &Path) -> Result<Report> {
+    let Ok(repo) = Repo::discover(start) else {
+        return Ok(Report::outside());
+    };
+    match workspace::current(&repo)? {
+        Some(workspace) => Report::of(&repo.hub, &workspace),
+        None => Ok(Report::outside()),
+    }
+}
+
+pub fn of_repo(repo: &Repo) -> Result<Vec<Report>> {
+    workspace::all(repo)?
+        .iter()
+        .map(|workspace| Report::of(&repo.hub, workspace))
+        .collect()
+}
+
+pub fn every_indexed() -> Result<Vec<Report>> {
+    let hubs: BTreeSet<PathBuf> = index::all()?.into_values().map(|entry| entry.hub).collect();
+    let mut reports = Vec::new();
+    for hub in hubs.iter().filter(|hub| hub.is_dir()) {
+        reports.extend(of_repo(&Repo::discover(hub)?)?);
+    }
+    Ok(reports)
+}

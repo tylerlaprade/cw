@@ -1,135 +1,122 @@
 # cw
 
-Creates isolated Git workspaces with separate services, ports, and database
-clones.
-
-Works on any repo that uses the `{stem}_{N}` sibling-directory convention.
-Configuration is largely autodetected; a `.devcli.toml` at repo root is
-optional and only needed for things the tool can't safely infer (per-service
-`pre_start` hooks, database clone config, repo-specific hooks, resolver
-choice, etc.).
+cw gives each coding-agent session its own git worktree, beside the main
+checkout, with a warm build folder and its own port band. Every commit lands
+on the base branch at once: cw rebases it onto origin, runs the repository's
+quick gate, and pushes, so no session drifts and no session's unfinished edits
+reach another's build.
 
 ## Install
 
 ```sh
 cargo install --path .
-# in your shell init (zsh/bash):
-eval "$(cw shell-init zsh)"          # or: eval "$(cw shell-init bash)"
-# fish (different syntax — eval can't read a multi-line function):
-cw shell-init fish | source
 ```
 
-The wrapper installs exactly one shell function (`cw`). `cd`, terminal
-title, and subprocess launches go through a `CW_WRAPPER=1` stdout contract
-so the wrapper can change the caller's shell state. No `eval` — argv records
-execute directly via shell arrays.
+## A session's life
 
-## Subcommands
-
-```
-cw <description>                         # create workspace, cd in, launch editor with prompt
-cw <target>                              # cd into workspace; target = N | PR# | branch
-cw -s <description>                      # stack on current branch (Graphite parent)
-cw --base <branch> <description>         # branch a new workspace off an arbitrary base
-cw --tmp <description>                   # ephemeral workspace in /tmp/{stem}_N
-cw <target> --continue                   # cd + claude --continue
-cw <target> --pr <N>                     # cd + claude --from-pr N
-
-cw open [target]                         # start services + open browser
-cw restack [target] [--resolver X] [--no-hook]    # rebase with optional hook + resolver
-cw resolve <files...> [--resolver X]     # run the resolver on conflicted files (for hooks)
-cw serve <start|stop|restart|status|logs|tail> [target] [--tail --open --no-ai -n N --service S]
-cw remove <target...> [--force --dry-run --no-close-tab]
-cw cleanup [--dry-run --force]
-cw triage [--verbose]                    # actionable PRs + tickets
-
-cw workspace list
-cw workspace resolve <target> [--json]
-cw workspace next-number                 # print lowest-available workspace number
-
-cw init                                  # scaffold minimal .devcli.toml
-cw shell-init <zsh|bash|fish>
-cw completions <zsh|bash|fish>
-cw config <show|validate>
-cw doctor
+```sh
+folder=$(cw -C ~/Code/Project new "Lobby design")   # make or reuse ~/Code/Project-lobby-design
+cd "$folder"                                        # start the agent here
+# ... edit ...
+cw land -m "Center the lobby title" lobby/title.rs  # commit, rebase, gate, push
+cw sync                                             # pick up others' landings between commits
+cw remove                                           # when the session ends; kept if anything is unlanded
 ```
 
-Any `<target>` slot accepts a workspace number, a PR number, or a branch
-name interchangeably. Numeric tokens prefer workspace-number resolution
-and fall through to PR lookup when no matching worktree exists.
+`cw new` is idempotent: the same name returns the same folder, and after the
+workspace was removed it makes it again from the base branch, so a resumed
+session finds its folder where it left it. `cw restore <folder>` does the same
+from the folder path alone, for a tool that only knows a dead session's
+working folder.
 
-## What's autodetected
-
-- **stem**: the basename of the main worktree, with a trailing `_N` stripped.
-- **base branch**: `develop` → `main` → `master`, whichever ref exists.
-- **services**: `manage.py` → Django backend (port `8000+N`); `package.json`
-  with a `dev`/`start` script → JS frontend (port `3000+N`).
-- **dep installers** (for background setup): `uv sync` when `uv.lock` +
-  `pyproject.toml` are present; `bun install` with a `bun.lock`; else
-  `npm install`.
-- **env file copy**: `.env` + `.env.local` at the repo root and in every
-  top-level subdir, unless `[env] copy = [...]` is set explicitly.
-- **integrations**: `gt` → Graphite on; `gh` → GitHub on; `claude`/`codex`
-  → available as resolvers; `direnv` → `.envrc` allowed on new worktrees.
-
-## What needs config
-
-A `.devcli.toml` is only needed when you want to:
-
-- Cap workspace count (also the number-vs-PR threshold; default 99): `[workspace] max_count`
-- Pre-start hooks per service (`[[services]]` with `pre_start` / `start_env`)
-- Clone per-workspace databases: `[databases] pattern`, `suffixes`, `clone`,
-  and a `post_clone` command (e.g. migrate the clone up to the branch's schema)
-- Hand off restack customization to a repo-specific hook:
-  `[restack] hook = "scripts/cw-restack-hook.sh"` (or drop one at that path
-  and it's picked up automatically).
-- Protect long-lived branches from the cleanup sweep + tune its inactivity
-  window: `[cleanup] protected_branches`, `stale_hours` (the base branch is
-  always protected; no branch names are hard-coded)
-- Triage tuning: `[triage] jira_statuses`, `jira_project` (branch-independent
-  ticket dashboard), `jira_site` (clickable Jira keys)
-- Merge Claude Code memories across worktrees: `[claude] memory_merge`
-- Post-create / pre-remove hooks: `[hooks]`
-- Explicit env strip/inject rules: `[env]`
-
-Run `cw init` for an interactive scaffolder, or `cw config show` to see
-the effective autodetected config before writing anything.
-
-## Wrapper record contract
-
-The binary emits TAB-separated records to stdout when `CW_WRAPPER=1`:
+## Commands
 
 ```
-CW<TAB>CD<TAB>/abs/path
-CW<TAB>TITLE<TAB>#3
-CW<TAB>MSG<TAB>Workspace 3 ready
-CW<TAB>EXEC<TAB>claude<TAB>--from-pr<TAB>7543
-CW<TAB>EXEC_BG<TAB>/path/script<TAB>--flag
-CW<TAB>CLOSE_TAB<TAB>1
+cw new <name> [--json]          make the workspace for a session, or reuse it; print its folder
+cw restore <folder> [--json]    make a removed workspace again from its old folder
+cw land [-m msg | -F file] [<path>...]
+                                commit the paths, rebase onto origin/<base>, run the gate, push
+cw sync                         bring the tree up to origin/<base> without touching uncommitted edits
+cw status [--json]              this workspace's unlanded commits, uncommitted edits, last failed land
+cw list [--all] [--json]        this repository's workspaces, or every workspace cw made on this machine
+cw remove [<name>...] [--dry-run]
+                                remove workspaces whose work has all landed and that nobody is in
+cw cleanup [--dry-run]          remove every workspace remove would remove
+cw config                       print the effective configuration
 ```
 
-`\`, `\t`, `\n`, `\r` in fields are backslash-escaped by the binary and
-unescaped in the wrapper via `printf %b`. Running `CW_WRAPPER=1 cw <args>`
-without the wrapper prints exactly what would happen — inspectable.
+`-C <dir>` runs any command as if cw started there, as with git. Exit codes:
+0 done, 1 a land or sync that failed, 2 a usage or setup error, 3 a workspace
+that remove kept.
 
-## Restack
+## Landing
 
-`cw restack` runs a generic loop — `gt r` or `git rebase {base}` — and on
-each conflict:
+`cw land` needs a clean tree apart from the paths it is given, so the gate
+builds exactly what lands. It commits those paths, fetches origin, rebases onto
+`origin/<base>`, runs `[land] gate` with `CW_LAND_BASE` set to the commit it
+lands on, and pushes `HEAD` to `<base>`. When someone else lands first, it
+rebases and runs the gate again. A conflict stops the rebase where git left
+it: resolve the files, `git add` them, and run `cw land` again. A failed land
+is recorded, and `cw status --json` shows it as `land_error` until a land
+succeeds.
 
-1. Invokes `./scripts/cw-restack-hook.sh` (or the configured path) with the
-   unresolved paths as argv. Hooks do arbitrary work: `makemigrations
-   --merge`, `pytest --snapshot-update`, `bun run lint --fix`, staging
-   anything they resolved.
-2. For whatever the hook left unresolved, calls the chosen resolver:
-   - `claude`: `claude -p ... --permission-mode acceptEdits`
-   - `codex`: `codex exec ...`
-   - `manual`: print file list, exit 0 — user resolves and re-runs.
-3. `git add -u && (gt continue | git rebase --continue)`.
-4. Loops.
+`cw sync` fast-forwards when the tree has no unpushed commits, which git does
+under uncommitted edits and refuses only when an incoming commit touches an
+edited file. With unpushed commits it replays them onto `origin/<base>` and
+moves the files the same way, so it also serves a shared main checkout that
+several sessions edit at once. It never stashes.
 
-Resume is free: kill mid-resolver and re-run `cw restack`; state is entirely
-in git.
+## What a workspace is
+
+- A worktree at `<main checkout>-<slug of the name>`, on branch `cw/<slug>`,
+  started from `origin/<base>`. It sits beside the main checkout, so tools that
+  find shared settings by relative path find them from either.
+- `cw.json` in the worktree's own git folder holds its name, number, base and
+  last land error. The worktree's `.git` file names that folder, so a hook can
+  tell a workspace apart with shell builtins alone.
+- A number from 1 to `[workspace] max_count` (99), the lowest free, kept across
+  `remove` and `restore`. Write it where the project's tools read it with
+  `[[env.inject]]`, such as a port offset.
+- The paths in `[warm] clone`, copied from the main checkout with one
+  copy-on-write clone (macOS clonefile; `cp --reflink=auto` elsewhere), so a
+  multi-gigabyte cargo build folder arrives in seconds and costs no disk until
+  files change. cargo's dependencies stay built; the workspace's own crates
+  rebuild once, since git gives their sources new times. cw holds cargo's
+  build locks in the source while it clones. Never clone a whole checkout
+  instead: cargo then calls everything fresh, and binaries keep the old
+  checkout's paths.
+- Untracked env files from the main checkout (`[env] copy`, by default `.env`,
+  `.env.local` and `.claude/settings.local.json`, plus each top-level folder's
+  `.env` and `.env.local`), and `direnv allow` for its `.envrc`.
+- An entry in `~/.local/state/cw/workspaces.json` (or `$XDG_STATE_HOME/cw`),
+  which `restore` and `list --all` read.
+
+`cw remove` keeps a workspace with uncommitted edits, unlanded commits, or a
+process other than its own callers working inside it, and says which. It
+deletes the worktree and its branch, never anything outside them.
+
+## Configuration
+
+An optional `.devcli.toml` at the repository root:
+
+```toml
+[workspace]
+base_branch = "master"        # default: origin's HEAD, else main, else master
+max_count = 99
+
+[warm]
+clone = [".cargo-target", "web-client/node_modules"]
+
+[env]
+copy = [".env.local"]         # replaces the default list
+
+[[env.inject]]
+file = ".envrc.local"
+line = "export WS_OFFSET={n}"  # {n}, {name} and {slug} are filled in
+
+[land]
+gate = "bin/land-gate"        # run with sh -c in the workspace
+```
 
 ## License
 

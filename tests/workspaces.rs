@@ -1,0 +1,449 @@
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use tempfile::TempDir;
+
+struct Fixture {
+    _root: TempDir,
+    origin: PathBuf,
+    hub: PathBuf,
+    home: PathBuf,
+    gitconfig: PathBuf,
+}
+
+impl Fixture {
+    fn new(config: &str) -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path().canonicalize().unwrap();
+        let home = base.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let gitconfig = base.join("gitconfig");
+        std::fs::write(
+            &gitconfig,
+            "[user]\n\tname = Test\n\temail = test@example.com\n[commit]\n\tgpgsign = false\n[init]\n\tdefaultBranch = master\n[advice]\n\tdetachedHead = false\n",
+        )
+        .unwrap();
+        let origin = base.join("origin.git");
+        let code = base.join("code");
+        std::fs::create_dir_all(&code).unwrap();
+        let fixture = Self {
+            _root: root,
+            origin: origin.clone(),
+            hub: code.join("Hub"),
+            home,
+            gitconfig,
+        };
+        fixture.git(&base, &["init", "--quiet", "--bare", "origin.git"]);
+        fixture.git(
+            &code,
+            &["clone", "--quiet", &origin.to_string_lossy(), "Hub"],
+        );
+        std::fs::write(
+            fixture.hub.join(".gitignore"),
+            "target/\n.envrc.local\n.env.local\n",
+        )
+        .unwrap();
+        std::fs::write(fixture.hub.join("shared.txt"), "one\ntwo\nthree\n").unwrap();
+        fixture.git(&fixture.hub, &["add", "."]);
+        fixture.git(&fixture.hub, &["commit", "--quiet", "-m", "start"]);
+        fixture.git(&fixture.hub, &["push", "--quiet", "origin", "master"]);
+        fixture.git(&fixture.hub, &["remote", "set-head", "origin", "master"]);
+        if !config.is_empty() {
+            std::fs::write(fixture.hub.join(".devcli.toml"), config).unwrap();
+        }
+        fixture
+    }
+
+    fn env(&self, command: &mut Command) {
+        command
+            .env("GIT_CONFIG_GLOBAL", &self.gitconfig)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &self.home)
+            .env("XDG_STATE_HOME", self.home.join("state"))
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE");
+    }
+
+    fn git(&self, dir: &Path, args: &[&str]) -> String {
+        let mut command = Command::new("git");
+        command.args(args).current_dir(dir);
+        self.env(&mut command);
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn cw(&self, dir: &Path, args: &[&str]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cw"));
+        command.args(args).current_dir(dir);
+        self.env(&mut command);
+        command.output().unwrap()
+    }
+
+    fn new_workspace(&self, name: &str) -> PathBuf {
+        let output = self.cw(&self.hub, &["new", name]);
+        assert_success(&output);
+        PathBuf::from(stdout(&output).trim())
+    }
+
+    fn origin_subjects(&self) -> Vec<String> {
+        self.git(&self.origin, &["log", "--format=%s", "master"])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn push_from_elsewhere(&self, file: &str, content: &str, message: &str) {
+        let elsewhere = self
+            .home
+            .join(format!("elsewhere-{}", file.replace('/', "-")));
+        if !elsewhere.exists() {
+            self.git(
+                &self.home,
+                &[
+                    "clone",
+                    "--quiet",
+                    &self.origin.to_string_lossy(),
+                    &elsewhere.to_string_lossy(),
+                ],
+            );
+        }
+        self.git(
+            &elsewhere,
+            &["pull", "--quiet", "--rebase", "origin", "master"],
+        );
+        std::fs::write(elsewhere.join(file), content).unwrap();
+        self.git(&elsewhere, &["add", file]);
+        self.git(&elsewhere, &["commit", "--quiet", "-m", message]);
+        self.git(&elsewhere, &["push", "--quiet", "origin", "HEAD:master"]);
+    }
+
+    fn status(&self, dir: &Path) -> Value {
+        let output = self.cw(dir, &["status", "--json"]);
+        assert_success(&output);
+        serde_json::from_str(&stdout(&output)).unwrap()
+    }
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn assert_success(output: &Output) {
+    assert!(
+        output.status.success(),
+        "cw failed with {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        stdout(output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn assert_code(output: &Output, code: i32) {
+    assert_eq!(
+        output.status.code(),
+        Some(code),
+        "stdout: {}\nstderr: {}",
+        stdout(output),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+const PORTS: &str = "[warm]\nclone = [\"target\"]\n[[env.inject]]\nfile = \".envrc.local\"\nline = \"export WS_OFFSET={n}\"\n";
+
+#[test]
+fn new_makes_a_warm_numbered_worktree_and_reuses_it() {
+    let fixture = Fixture::new(PORTS);
+    std::fs::create_dir_all(fixture.hub.join("target/debug")).unwrap();
+    std::fs::write(fixture.hub.join("target/debug/app"), "built").unwrap();
+    std::fs::write(fixture.hub.join(".env.local"), "SECRET=1\n").unwrap();
+
+    let lobby = fixture.new_workspace("Lobby design");
+    assert_eq!(lobby, fixture.hub.with_file_name("Hub-lobby-design"));
+    assert_eq!(
+        fixture.git(&lobby, &["branch", "--show-current"]),
+        "cw/lobby-design"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lobby.join("target/debug/app")).unwrap(),
+        "built"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lobby.join(".env.local")).unwrap(),
+        "SECRET=1\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(lobby.join(".envrc.local")).unwrap(),
+        "export WS_OFFSET=1\n"
+    );
+
+    let other: Value = serde_json::from_str(&stdout(
+        &fixture.cw(&fixture.hub, &["new", "Other", "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(other["number"], 2);
+    assert_eq!(other["created"], true);
+
+    let again: Value = serde_json::from_str(&stdout(
+        &fixture.cw(&lobby, &["new", "Lobby design", "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(again["created"], false);
+    assert_eq!(again["number"], 1);
+}
+
+#[test]
+fn landing_rebases_onto_origin_and_keeps_history_linear() {
+    let fixture = Fixture::new("");
+    let first = fixture.new_workspace("first");
+    let second = fixture.new_workspace("second");
+    std::fs::write(first.join("a.txt"), "a\n").unwrap();
+    std::fs::write(second.join("b.txt"), "b\n").unwrap();
+
+    assert_success(&fixture.cw(&first, &["land", "-m", "add a", "a.txt"]));
+    assert_success(&fixture.cw(&second, &["land", "-m", "add b", "b.txt"]));
+
+    assert_eq!(fixture.origin_subjects(), ["add b", "add a", "start"]);
+    assert_eq!(
+        fixture.git(
+            &fixture.origin,
+            &["rev-list", "--merges", "--count", "master"]
+        ),
+        "0"
+    );
+    let status = fixture.status(&second);
+    assert_eq!(status["unlanded"].as_array().unwrap().len(), 0);
+    assert!(status["land_error"].is_null());
+}
+
+#[test]
+fn landing_refuses_edits_left_out_of_the_commit() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("partial");
+    std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
+    std::fs::write(workspace.join("scratch.txt"), "notes\n").unwrap();
+
+    let output = fixture.cw(&workspace, &["land", "-m", "add a", "a.txt"]);
+    assert_code(&output, 1);
+    assert!(stdout(&output).contains("scratch.txt"));
+    assert_eq!(
+        fixture.git(&workspace, &["rev-list", "--count", "origin/master..HEAD"]),
+        "0"
+    );
+    assert_eq!(fixture.origin_subjects(), ["start"]);
+}
+
+#[test]
+fn a_failed_gate_keeps_the_commit_and_records_why() {
+    let fixture = Fixture::new("[land]\ngate = \"exit 7\"\n");
+    let workspace = fixture.new_workspace("gated");
+    std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
+
+    assert_code(
+        &fixture.cw(&workspace, &["land", "-m", "add a", "a.txt"]),
+        1,
+    );
+    assert_eq!(fixture.origin_subjects(), ["start"]);
+    let status = fixture.status(&workspace);
+    assert_eq!(status["unlanded"][0]["subject"], "add a");
+    assert_eq!(status["land_error"]["step"], "gate");
+}
+
+#[test]
+fn the_gate_sees_the_base_it_lands_on() {
+    let fixture =
+        Fixture::new("[land]\ngate = \"git diff --name-only $CW_LAND_BASE HEAD > ../gate-saw\"\n");
+    let workspace = fixture.new_workspace("seen");
+    std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
+    assert_success(&fixture.cw(&workspace, &["land", "-m", "add a", "a.txt"]));
+    let saw = std::fs::read_to_string(workspace.with_file_name("gate-saw")).unwrap();
+    assert_eq!(saw, "a.txt\n");
+}
+
+#[test]
+fn a_conflicting_land_stops_and_continues_after_resolution() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("clash");
+    fixture.push_from_elsewhere("shared.txt", "one\nTWO from origin\nthree\n", "origin edit");
+    std::fs::write(
+        workspace.join("shared.txt"),
+        "one\nTWO from workspace\nthree\n",
+    )
+    .unwrap();
+
+    let stopped = fixture.cw(&workspace, &["land", "-m", "workspace edit", "shared.txt"]);
+    assert_code(&stopped, 1);
+    assert!(stdout(&stopped).contains("conflicts in shared.txt"));
+    assert_eq!(fixture.status(&workspace)["land_error"]["step"], "rebase");
+
+    std::fs::write(workspace.join("shared.txt"), "one\nTWO from both\nthree\n").unwrap();
+    fixture.git(&workspace, &["add", "shared.txt"]);
+    assert_success(&fixture.cw(&workspace, &["land"]));
+    assert_eq!(
+        fixture.origin_subjects(),
+        ["workspace edit", "origin edit", "start"]
+    );
+    assert!(fixture.status(&workspace)["land_error"].is_null());
+}
+
+#[test]
+fn a_push_race_rebases_and_runs_the_gate_again() {
+    let fixture = Fixture::new("");
+    let racer = fixture.home.join("race.sh");
+    let marker = fixture.home.join("raced");
+    let elsewhere = fixture.home.join("racer-clone");
+    fixture.git(
+        &fixture.home,
+        &[
+            "clone",
+            "--quiet",
+            &fixture.origin.to_string_lossy(),
+            &elsewhere.to_string_lossy(),
+        ],
+    );
+    std::fs::write(
+        &racer,
+        format!(
+            "[ -e '{marker}' ] && exit 0\ntouch '{marker}'\ncd '{elsewhere}' && echo r > r.txt && git add r.txt && git commit -qm 'raced in' && git push -q origin HEAD:master\n",
+            marker = marker.display(),
+            elsewhere = elsewhere.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.hub.join(".devcli.toml"),
+        format!("[land]\ngate = \"sh '{}'\"\n", racer.display()),
+    )
+    .unwrap();
+    let workspace = fixture.new_workspace("racing");
+    std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
+
+    let output = fixture.cw(&workspace, &["land", "-m", "add a", "a.txt"]);
+    assert_success(&output);
+    assert!(stdout(&output).contains("moved while landing"));
+    assert_eq!(fixture.origin_subjects(), ["add a", "raced in", "start"]);
+}
+
+#[test]
+fn sync_fast_forwards_under_uncommitted_edits_and_refuses_overlap() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("syncing");
+    std::fs::write(workspace.join("shared.txt"), "one\ntwo\nthree\nmine\n").unwrap();
+
+    fixture.push_from_elsewhere("other.txt", "theirs\n", "other file");
+    assert_success(&fixture.cw(&workspace, &["sync"]));
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("other.txt")).unwrap(),
+        "theirs\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("shared.txt")).unwrap(),
+        "one\ntwo\nthree\nmine\n"
+    );
+
+    fixture.push_from_elsewhere("shared.txt", "ONE\ntwo\nthree\n", "same file");
+    assert_code(&fixture.cw(&workspace, &["sync"]), 1);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("shared.txt")).unwrap(),
+        "one\ntwo\nthree\nmine\n"
+    );
+}
+
+#[test]
+fn sync_in_the_main_checkout_replays_unpushed_commits_without_stashing() {
+    let fixture = Fixture::new("");
+    std::fs::write(fixture.hub.join("local.txt"), "local\n").unwrap();
+    fixture.git(&fixture.hub, &["add", "local.txt"]);
+    fixture.git(&fixture.hub, &["commit", "--quiet", "-m", "unpushed"]);
+    std::fs::write(fixture.hub.join("shared.txt"), "one\ntwo\nthree\nwip\n").unwrap();
+    fixture.push_from_elsewhere("other.txt", "theirs\n", "landed elsewhere");
+
+    assert_success(&fixture.cw(&fixture.hub, &["sync"]));
+    assert_eq!(
+        fixture.git(&fixture.hub, &["log", "--format=%s", "-3"]),
+        "unpushed\nlanded elsewhere\nstart"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.hub.join("other.txt")).unwrap(),
+        "theirs\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.hub.join("shared.txt")).unwrap(),
+        "one\ntwo\nthree\nwip\n"
+    );
+    assert_eq!(
+        fixture.git(
+            &fixture.hub,
+            &["status", "--porcelain", "--untracked-files=no"]
+        ),
+        "M shared.txt"
+    );
+}
+
+#[test]
+fn status_outside_a_workspace_says_so() {
+    let fixture = Fixture::new("");
+    assert_eq!(fixture.status(&fixture.hub)["workspace"], false);
+    assert_eq!(fixture.status(&fixture.home)["workspace"], false);
+}
+
+#[test]
+fn remove_keeps_unlanded_or_occupied_work_and_restore_brings_it_back() {
+    let fixture = Fixture::new(PORTS);
+    let workspace = fixture.new_workspace("Short lived");
+    std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
+    fixture.git(&workspace, &["add", "a.txt"]);
+    fixture.git(&workspace, &["commit", "--quiet", "-m", "add a"]);
+
+    let kept = fixture.cw(&workspace, &["remove"]);
+    assert_code(&kept, 3);
+    assert!(stdout(&kept).contains("not on origin/master"));
+
+    assert_success(&fixture.cw(&workspace, &["land"]));
+    let mut sitter = Command::new("sleep");
+    let mut sitter = sitter.arg("60").current_dir(&workspace).spawn().unwrap();
+    let occupied = fixture.cw(&fixture.hub, &["remove", "Short lived"]);
+    sitter.kill().unwrap();
+    sitter.wait().unwrap();
+    assert_code(&occupied, 3);
+    assert!(stdout(&occupied).contains("in use by sleep"));
+
+    assert_success(&fixture.cw(&workspace, &["remove"]));
+    assert!(!workspace.exists());
+    assert_eq!(fixture.git(&fixture.hub, &["branch", "--list", "cw/*"]), "");
+
+    let restored = fixture.cw(&fixture.hub, &["restore", &workspace.to_string_lossy()]);
+    assert_success(&restored);
+    assert_eq!(stdout(&restored).trim(), workspace.to_string_lossy());
+    assert!(workspace.join("a.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".envrc.local")).unwrap(),
+        "export WS_OFFSET=1\n"
+    );
+}
+
+#[test]
+fn list_all_covers_every_hub_cw_has_seen() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("listed");
+    let output = fixture.cw(&fixture.home, &["list", "--all", "--json"]);
+    assert_success(&output);
+    let listed: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let entries = listed.as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["path"], workspace.to_string_lossy().as_ref());
+    assert_eq!(entries[0]["hub"], fixture.hub.to_string_lossy().as_ref());
+    assert_eq!(entries[0]["name"], "listed");
+}
+
+#[test]
+fn land_outside_a_workspace_explains_itself() {
+    let fixture = Fixture::new("");
+    let output = fixture.cw(&fixture.hub, &["land"]);
+    assert_code(&output, 2);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("runs inside a workspace"));
+}

@@ -1,160 +1,189 @@
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use crate::config::Config;
+use crate::git::Repo;
+use crate::{index, land, status, workspace};
+use anyhow::{Context, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+use std::process::ExitCode;
 
-#[derive(Parser, Debug)]
+#[derive(Parser)]
 #[command(
     name = "cw",
     version,
-    about = "Creates isolated Git workspaces with separate services, ports, and database clones.",
-    disable_help_subcommand = true
+    about = "One git worktree per agent session, with a warm build folder, landing every commit on the base branch at once."
 )]
 pub struct Cli {
+    /// Run as if cw started in this folder.
+    #[arg(short = 'C', global = true, value_name = "DIR")]
+    dir: Option<PathBuf>,
     #[command(subcommand)]
-    pub command: Command,
+    command: Command,
 }
 
-#[derive(Subcommand, Debug)]
-pub enum Command {
-    /// Emit the shell-wrapper source. Install with `eval "$(cw shell-init
-    /// zsh)"` (zsh/bash) or `cw shell-init fish | source` (fish).
-    ShellInit {
-        #[arg(value_enum)]
-        shell: Shell,
-    },
-    /// Check PATH for required + optional dependencies.
-    Doctor,
-    /// Config tools: show the effective merged config, etc.
-    Config {
-        #[command(subcommand)]
-        action: ConfigAction,
-    },
-    /// Start/stop/status/logs for configured services in a workspace.
-    Serve(ServeArgs),
-    /// Start services + open the project in the browser.
-    Open { target: Option<String> },
-    /// Rebase + auto-resolve conflicts (optional hook + resolver).
-    Restack(RestackArgs),
-    /// Run the configured resolver on the given conflicted files.
-    /// Intended for restack hooks that need the user's resolver without
-    /// hardcoding a specific CLI.
-    Resolve(ResolveArgs),
-    /// Tear down one or more workspaces.
-    Remove(RemoveArgs),
-    /// Sweep stale workspaces + branches + orphaned DBs.
-    Cleanup(CleanupArgs),
-    /// Dashboard: actionable PRs + tickets.
-    Triage(TriageArgs),
-    /// Workspace inventory + machine-readable resolution.
-    Workspace(WorkspaceArgs),
-    /// Interactive scaffolder for .devcli.toml (minimum overrides).
-    Init,
-    /// Emit shell completions for the given shell.
-    Completions {
-        #[arg(value_enum)]
-        shell: Shell,
-    },
-}
-
-#[derive(Subcommand, Debug)]
-pub enum ConfigAction {
-    /// Print the effective merged config (autodetect + optional .devcli.toml).
-    Show,
-    /// Validate .devcli.toml (if present) and exit nonzero on error.
-    Validate,
-}
-
-#[derive(Args, Debug)]
-pub struct ServeArgs {
-    /// start, stop, restart, status, logs, tail
-    pub action: String,
-    /// N | PR# | branch — selects workspace (default: cwd-derived).
-    pub target: Option<String>,
-    /// Follow (tail -f) the log stream. Applicable to start/logs.
-    #[arg(long)]
-    pub tail: bool,
-    /// Open the project URL in the browser after start.
-    #[arg(long)]
-    pub open: bool,
-    /// Skip AI-mode pre-start hook.
-    #[arg(long)]
-    pub no_ai: bool,
-    /// Number of log lines for logs/tail.
-    #[arg(short = 'n', long)]
-    pub lines: Option<usize>,
-    /// Service name filter (defaults to all configured).
-    #[arg(long)]
-    pub service: Option<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct RestackArgs {
-    /// N | PR# | branch (default: cwd-derived workspace).
-    pub target: Option<String>,
-    /// Override the resolver (claude | codex | manual).
-    #[arg(long)]
-    pub resolver: Option<String>,
-    /// Skip the repo hook script if present.
-    #[arg(long)]
-    pub no_hook: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct ResolveArgs {
-    /// Conflicted files to hand to the configured resolver.
-    pub files: Vec<String>,
-    /// Override the resolver (claude | codex | manual).
-    #[arg(long)]
-    pub resolver: Option<String>,
-}
-
-#[derive(Args, Debug)]
-pub struct RemoveArgs {
-    /// N | PR# | branch — accepts multiple.
-    pub targets: Vec<String>,
-    #[arg(long)]
-    pub force: bool,
-    #[arg(long)]
-    pub dry_run: bool,
-    #[arg(long)]
-    pub no_close_tab: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct CleanupArgs {
-    #[arg(long)]
-    pub dry_run: bool,
-    #[arg(long)]
-    pub force: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct TriageArgs {
-    #[arg(short, long)]
-    pub verbose: bool,
-}
-
-#[derive(Args, Debug)]
-pub struct WorkspaceArgs {
-    #[command(subcommand)]
-    pub action: WorkspaceAction,
-}
-
-#[derive(Subcommand, Debug)]
-pub enum WorkspaceAction {
-    /// List all workspaces with status.
-    List,
-    /// Machine-readable resolution: target -> {dir, branch, n}.
-    Resolve {
-        target: String,
+#[derive(Subcommand)]
+enum Command {
+    /// Make the workspace for a session, or reuse it, and print its folder.
+    New {
+        name: String,
         #[arg(long)]
         json: bool,
     },
-    /// Print the lowest-available workspace number (dry-run claim).
-    NextNumber,
+    /// Make a removed workspace again from its old folder.
+    Restore {
+        folder: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show this workspace's unlanded commits, uncommitted edits and last failed land.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// List this repository's workspaces, or with --all every workspace cw made on this machine.
+    List {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Bring the tree up to the base branch on origin without touching uncommitted edits.
+    Sync,
+    /// Commit the paths, rebase onto the base branch on origin, run the gate, and push.
+    Land {
+        /// Commit message, as for git commit -m; repeat for more paragraphs.
+        #[arg(short = 'm', value_name = "MESSAGE")]
+        message: Vec<String>,
+        /// Read the commit message from a file, or from stdin with -.
+        #[arg(short = 'F', value_name = "FILE", conflicts_with = "message")]
+        file: Option<PathBuf>,
+        paths: Vec<PathBuf>,
+    },
+    /// Remove workspaces whose work has all landed and that nobody is in.
+    Remove {
+        names: Vec<String>,
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Remove every workspace of this repository that remove would remove.
+    Cleanup {
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Print the effective configuration.
+    Config,
 }
 
-#[derive(ValueEnum, Clone, Copy, Debug)]
-pub enum Shell {
-    Zsh,
-    Bash,
-    Fish,
+pub enum Outcome {
+    Done,
+    Failed,
+    Kept,
+}
+
+impl Outcome {
+    pub fn exit_code(&self) -> ExitCode {
+        match self {
+            Self::Done => ExitCode::SUCCESS,
+            Self::Failed => ExitCode::from(1),
+            Self::Kept => ExitCode::from(3),
+        }
+    }
+}
+
+pub fn run(cli: Cli) -> Result<Outcome> {
+    let cwd = std::env::current_dir().context("reading the current folder")?;
+    let start = cli.dir.map_or_else(|| cwd.clone(), |dir| cwd.join(dir));
+    match cli.command {
+        Command::New { name, json } => {
+            let repo = Repo::discover(&start)?;
+            let config = Config::load(&repo)?;
+            let made = workspace::new(&repo, &config, &name)?;
+            print_made(&made, json)?;
+            Ok(Outcome::Done)
+        }
+        Command::Restore { folder, json } => {
+            let folder = cwd.join(folder);
+            let entry = index::lookup(&folder)?.with_context(|| {
+                format!("cw has no record of a workspace at {}", folder.display())
+            })?;
+            let repo = Repo::discover(&entry.hub)?;
+            let config = Config::load(&repo)?;
+            let made = workspace::new(&repo, &config, &entry.name)?;
+            print_made(&made, json)?;
+            Ok(Outcome::Done)
+        }
+        Command::Status { json } => {
+            let report = status::here(&start)?;
+            if json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print!("{}", report.describe());
+            }
+            Ok(Outcome::Done)
+        }
+        Command::List { all, json } => {
+            let reports = if all {
+                status::every_indexed()?
+            } else {
+                status::of_repo(&Repo::discover(&start)?)?
+            };
+            if json {
+                println!("{}", serde_json::to_string(&reports)?);
+            } else {
+                for report in &reports {
+                    print!("{}", report.describe());
+                }
+            }
+            Ok(Outcome::Done)
+        }
+        Command::Sync => {
+            let repo = Repo::discover(&start)?;
+            land::sync(&repo, &Config::load(&repo)?)
+        }
+        Command::Land {
+            message,
+            file,
+            paths,
+        } => {
+            let repo = Repo::discover(&start)?;
+            let commit = land::Commit {
+                messages: message,
+                message_file: file.map(|file| {
+                    if file.as_os_str() == "-" {
+                        file
+                    } else {
+                        start.join(file)
+                    }
+                }),
+                paths: paths.iter().map(|path| start.join(path)).collect(),
+            };
+            land::land(&repo, &Config::load(&repo)?, &commit)
+        }
+        Command::Remove { names, dry_run } => {
+            let repo = Repo::discover(&start)?;
+            let targets = workspace::targets(&repo, &names)?;
+            workspace::remove(&repo, &targets, dry_run)
+        }
+        Command::Cleanup { dry_run } => {
+            let repo = Repo::discover(&start)?;
+            let targets = workspace::all(&repo)?;
+            workspace::remove(&repo, &targets, dry_run)?;
+            repo.git(&["worktree", "prune"])?;
+            Ok(Outcome::Done)
+        }
+        Command::Config => {
+            let repo = Repo::discover(&start)?;
+            let config = Config::load(&repo)?;
+            print!("{}", config.describe(&repo)?);
+            Ok(Outcome::Done)
+        }
+    }
+}
+
+fn print_made(made: &workspace::Made, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string(made)?);
+    } else {
+        println!("{}", made.path.display());
+    }
+    Ok(())
 }
