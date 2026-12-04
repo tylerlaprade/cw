@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -44,23 +44,47 @@ impl CwdTable {
         let folder = folder
             .canonicalize()
             .unwrap_or_else(|_| folder.to_path_buf());
-        let mut inside: Vec<Occupant> = self
+        let inside = |pid: &u32| {
+            self.processes
+                .get(pid)
+                .and_then(|process| process.cwd.as_ref())
+                .is_some_and(|cwd| cwd.starts_with(&folder))
+        };
+        let own = self.own_processes(self.ancestors.iter().rev().find(|pid| inside(pid)));
+        let mut occupants: Vec<Occupant> = self
             .processes
             .iter()
-            .filter(|(pid, _)| !self.ancestors.contains(pid))
-            .filter(|(_, process)| {
-                process
-                    .cwd
-                    .as_ref()
-                    .is_some_and(|cwd| cwd.starts_with(&folder))
-            })
+            .filter(|(pid, _)| inside(pid) && !own.contains(pid))
             .map(|(pid, process)| Occupant {
                 pid: *pid,
                 command: process.command.clone(),
             })
             .collect();
-        inside.sort_by_key(|occupant| occupant.pid);
-        inside
+        occupants.sort_by_key(|occupant| occupant.pid);
+        occupants
+    }
+
+    // When cw runs inside the folder, as a session's own hook does, everything under the
+    // session's outermost process there (its shell, the agent and the agent's helpers) is its own.
+    fn own_processes(&self, root: Option<&u32>) -> HashSet<u32> {
+        let mut own: HashSet<u32> = self.ancestors.iter().copied().collect();
+        let Some(&root) = root else {
+            return own;
+        };
+        let mut subtree = HashSet::new();
+        let mut pending = vec![root];
+        while let Some(parent) = pending.pop() {
+            if subtree.insert(parent) {
+                pending.extend(
+                    self.processes
+                        .iter()
+                        .filter(|(_, process)| process.parent == parent)
+                        .map(|(pid, _)| *pid),
+                );
+            }
+        }
+        own.extend(subtree);
+        own
     }
 }
 
@@ -119,20 +143,34 @@ mod tests {
     use super::{CwdTable, ancestors_of, parse};
     use std::path::Path;
 
-    const LSOF: &str = "p10\nR1\nczsh\nfcwd\nn/work/ws\np11\nR10\ncclaude\nfcwd\nn/work/ws\np12\nR11\ncsh\nfcwd\nn/work/ws/sub\np13\nR1\ncnode\nfcwd\nn/work/ws/web\np14\nR1\ncvim\nfcwd\nn/work/ws-other\n";
+    const LSOF: &str = "p9\nR1\ncrex\nfcwd\nn/\np10\nR9\nczsh\nfcwd\nn/work/ws\np11\nR10\ncclaude\nfcwd\nn/work/ws\np12\nR11\ncsh\nfcwd\nn/work/ws/sub\np15\nR11\nccaffeinate\nfcwd\nn/work/ws\np13\nR9\ncnode\nfcwd\nn/work/ws/web\np14\nR1\ncvim\nfcwd\nn/work/ws-other\np20\nR1\ncoutside\nfcwd\nn/home\n";
 
-    #[test]
-    fn occupants_skip_ancestors_and_sibling_folders() {
+    fn table_seen_from(pid: u32) -> CwdTable {
         let processes = parse(LSOF);
-        let ancestors = ancestors_of(12, &processes);
-        assert_eq!(ancestors, [12, 11, 10]);
-        let table = CwdTable {
+        let ancestors = ancestors_of(pid, &processes);
+        CwdTable {
             processes,
             ancestors,
-        };
-        let inside = table.occupants(Path::new("/work/ws"));
-        assert_eq!(inside.len(), 1);
-        assert_eq!(inside[0].pid, 13);
-        assert_eq!(inside[0].command, "node");
+        }
+    }
+
+    fn occupant_pids(table: &CwdTable) -> Vec<u32> {
+        table
+            .occupants(Path::new("/work/ws"))
+            .iter()
+            .map(|occupant| occupant.pid)
+            .collect()
+    }
+
+    #[test]
+    fn inside_a_session_its_own_processes_are_not_occupants() {
+        let table = table_seen_from(12);
+        assert_eq!(table.ancestors, [12, 11, 10, 9]);
+        assert_eq!(occupant_pids(&table), [13]);
+    }
+
+    #[test]
+    fn from_outside_every_process_in_the_folder_is_an_occupant() {
+        assert_eq!(occupant_pids(&table_seen_from(20)), [10, 11, 12, 13, 15]);
     }
 }
