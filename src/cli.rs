@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::git::Repo;
-use crate::{index, land, status, workspace};
+use crate::{land, status, workspace};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -25,6 +25,10 @@ enum Command {
     /// Make the workspace for a session, or reuse it, and print its folder.
     New {
         name: String,
+        /// The agent session that owns the workspace: only that session gets it back,
+        /// and a different session with the same name gets a fresh one.
+        #[arg(long, value_name = "ID")]
+        session: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -93,22 +97,19 @@ pub fn run(cli: Cli) -> Result<Outcome> {
     let cwd = std::env::current_dir().context("reading the current folder")?;
     let start = cli.dir.map_or_else(|| cwd.clone(), |dir| cwd.join(dir));
     match cli.command {
-        Command::New { name, json } => {
+        Command::New {
+            name,
+            session,
+            json,
+        } => {
             let repo = Repo::discover(&start)?;
             let config = Config::load(&repo)?;
-            let made = workspace::new(&repo, &config, &name)?;
+            let made = workspace::new(&repo, &config, &name, session.as_deref())?;
             print_made(&made, json)?;
             Ok(Outcome::Done)
         }
         Command::Restore { folder, json } => {
-            let folder = cwd.join(folder);
-            let entry = index::lookup(&folder)?.with_context(|| {
-                format!("cw has no record of a workspace at {}", folder.display())
-            })?;
-            let repo = Repo::discover(&entry.hub)?;
-            let config = Config::load(&repo)?;
-            let made = workspace::new(&repo, &config, &entry.name)?;
-            print_made(&made, json)?;
+            print_made(&workspace::restore(&cwd.join(folder))?, json)?;
             Ok(Outcome::Done)
         }
         Command::Status { json } => {

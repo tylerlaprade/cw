@@ -491,6 +491,77 @@ fn files_cw_writes_never_count_as_edits() {
     assert_success(&fixture.cw(&workspace, &["remove"]));
 }
 
+fn new_for(fixture: &Fixture, name: &str, session: &str) -> Value {
+    let output = fixture.cw(&fixture.hub, &["new", name, "--session", session, "--json"]);
+    assert_success(&output);
+    serde_json::from_str(&stdout(&output)).unwrap()
+}
+
+#[test]
+fn only_the_owning_session_gets_a_workspace_back() {
+    let fixture = Fixture::new("");
+    let first = new_for(&fixture, "Lobby", "session-a");
+    assert_eq!(
+        first["path"],
+        fixture
+            .hub
+            .with_file_name("Hub-lobby")
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(first["session"], "session-a");
+
+    let again = new_for(&fixture, "Lobby", "session-a");
+    assert_eq!(again["created"], false);
+    assert_eq!(again["path"], first["path"]);
+
+    let stranger = new_for(&fixture, "Lobby", "session-b");
+    assert_eq!(stranger["name"], "Lobby 2");
+    assert_eq!(
+        stranger["path"],
+        fixture
+            .hub
+            .with_file_name("Hub-lobby-2")
+            .to_string_lossy()
+            .as_ref()
+    );
+    assert_eq!(stranger["branch"], "cw/lobby-2");
+
+    let first_folder = PathBuf::from(first["path"].as_str().unwrap());
+    assert_success(&fixture.cw(&first_folder, &["remove"]));
+    let resumed = new_for(&fixture, "Lobby", "session-a");
+    assert_eq!(resumed["created"], true);
+    assert_eq!(resumed["path"], first["path"]);
+    assert_eq!(fixture.status(&first_folder)["session"], "session-a");
+
+    let latecomer = new_for(&fixture, "Lobby", "session-c");
+    assert_eq!(latecomer["name"], "Lobby 3");
+}
+
+#[test]
+fn new_again_finishes_a_workspace_that_was_cut_off() {
+    let fixture = Fixture::new(PORTS);
+    std::fs::create_dir_all(fixture.hub.join("target/debug")).unwrap();
+    std::fs::write(fixture.hub.join("target/debug/app"), "built").unwrap();
+    let workspace = fixture.new_workspace("cut off");
+    std::fs::remove_dir_all(workspace.join("target")).unwrap();
+    std::fs::remove_file(workspace.join(".envrc.local")).unwrap();
+
+    let again: Value = serde_json::from_str(&stdout(
+        &fixture.cw(&fixture.hub, &["new", "cut off", "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(again["created"], false);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("target/debug/app")).unwrap(),
+        "built"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join(".envrc.local")).unwrap(),
+        "export WS_OFFSET=1\n"
+    );
+}
+
 #[test]
 fn list_all_covers_every_hub_cw_has_seen() {
     let fixture = Fixture::new("");

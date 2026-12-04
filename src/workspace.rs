@@ -19,6 +19,8 @@ const BRANCH_PREFIX: &str = "cw/";
 pub struct Meta {
     pub name: String,
     pub slug: String,
+    #[serde(default)]
+    pub session: Option<String>,
     pub number: u32,
     pub base: String,
     pub land_error: Option<LandError>,
@@ -85,6 +87,7 @@ impl Workspace {
 pub struct Made {
     pub path: PathBuf,
     pub name: String,
+    pub session: Option<String>,
     pub number: u32,
     pub branch: String,
     pub created: bool,
@@ -95,6 +98,7 @@ impl Made {
         Self {
             path: workspace.folder.clone(),
             name: workspace.meta.name.clone(),
+            session: workspace.meta.session.clone(),
             number: workspace.meta.number,
             branch: workspace.branch(),
             created,
@@ -188,49 +192,168 @@ pub fn folder_for(repo: &Repo, slug: &str) -> Result<PathBuf> {
     Ok(parent.join(format!("{stem}-{slug}")))
 }
 
-pub fn new(repo: &Repo, config: &Config, name: &str) -> Result<Made> {
+struct Identity {
+    name: String,
+    slug: String,
+    session: Option<String>,
+}
+
+const MAX_SUFFIX: u32 = 99;
+
+pub fn new(repo: &Repo, config: &Config, name: &str, session: Option<&str>) -> Result<Made> {
     let slug = slugify(name);
     if slug.is_empty() {
         bail!("{name:?} has no letters or digits to name a workspace with");
     }
-    let folder = folder_for(repo, &slug)?;
     let lock = File::create(repo.common_dir.join("cw.lock"))?;
     lock.lock().context("locking the repository for cw new")?;
-    if let Some(existing) = all(repo)?
+    let mut live = all(repo)?;
+    let named_folder = folder_for(repo, &slug)?;
+    let owned = live.iter().position(|workspace| match session {
+        Some(id) => workspace.meta.session.as_deref() == Some(id),
+        None => workspace.folder == named_folder,
+    });
+    let removed_but_owned = match session {
+        Some(id) => index::owned_by(&repo.hub, id)?,
+        None => None,
+    };
+    let (workspace, created) = if let Some(position) = owned {
+        (live.swap_remove(position), false)
+    } else if let Some((folder, entry)) = removed_but_owned {
+        let identity = Identity {
+            slug: entry.slug(),
+            name: entry.name,
+            session: entry.session,
+        };
+        (make(repo, config, &folder, identity)?, true)
+    } else {
+        let (folder, identity) = match session {
+            Some(id) => free_identity(repo, name, &slug, id)?,
+            None => (
+                named_folder,
+                Identity {
+                    name: name.to_string(),
+                    slug,
+                    session: None,
+                },
+            ),
+        };
+        (make(repo, config, &folder, identity)?, true)
+    };
+    finish(repo, config, &workspace)?;
+    Ok(Made::of(&workspace, created))
+}
+
+pub fn restore(folder: &Path) -> Result<Made> {
+    let entry = index::lookup(folder)?
+        .with_context(|| format!("cw has no record of a workspace at {}", folder.display()))?;
+    let repo = Repo::discover(&entry.hub)?;
+    let config = Config::load(&repo)?;
+    let lock = File::create(repo.common_dir.join("cw.lock"))?;
+    lock.lock()
+        .context("locking the repository for cw restore")?;
+    let existing = all(&repo)?
         .into_iter()
-        .find(|workspace| workspace.folder == folder)
-    {
-        return Ok(Made::of(&existing, false));
+        .find(|workspace| workspace.folder == folder);
+    let (workspace, created) = if let Some(workspace) = existing {
+        (workspace, false)
+    } else {
+        let identity = Identity {
+            slug: entry.slug(),
+            name: entry.name,
+            session: entry.session,
+        };
+        (make(&repo, &config, folder, identity)?, true)
+    };
+    finish(&repo, &config, &workspace)?;
+    Ok(Made::of(&workspace, created))
+}
+
+fn free_identity(
+    repo: &Repo,
+    name: &str,
+    slug: &str,
+    session: &str,
+) -> Result<(PathBuf, Identity)> {
+    let recorded = index::all()?;
+    for suffix in 1..=MAX_SUFFIX {
+        let (name, slug) = if suffix == 1 {
+            (name.to_string(), slug.to_string())
+        } else {
+            (format!("{name} {suffix}"), format!("{slug}-{suffix}"))
+        };
+        let folder = folder_for(repo, &slug)?;
+        let taken = folder.exists()
+            || recorded.contains_key(&folder)
+            || has_commit(&repo.hub, &format!("refs/heads/{BRANCH_PREFIX}{slug}"))?;
+        if !taken {
+            let identity = Identity {
+                name,
+                slug,
+                session: Some(session.to_string()),
+            };
+            return Ok((folder, identity));
+        }
     }
-    if folder.exists() {
-        bail!("{} exists and is not a cw workspace", folder.display());
-    }
-    let base = config.base_branch(repo)?;
-    if let Err(error) = fetch(&repo.hub, &base) {
-        eprintln!(
-            "cw: working from the last fetched origin/{base}, since fetching failed: {error:#}"
-        );
-    }
-    let number = free_number(repo, config, &folder)?;
-    let branch = format!("{BRANCH_PREFIX}{slug}");
-    add_worktree(repo, &folder, &branch, &format!("origin/{base}"))?;
-    let git_dir = PathBuf::from(run_in(
-        &folder,
-        &["rev-parse", "--path-format=absolute", "--git-dir"],
-    )?);
-    let meta = Meta {
-        name: name.to_string(),
+    bail!("every workspace name from {name:?} to {name:?} {MAX_SUFFIX} is taken")
+}
+
+fn make(repo: &Repo, config: &Config, folder: &Path, identity: Identity) -> Result<Workspace> {
+    let Identity {
+        name,
         slug,
-        number,
+        session,
+    } = identity;
+    let base = config.base_branch(repo)?;
+    let unfinished = unfinished_git_dir(repo, folder);
+    if unfinished.is_none() {
+        if folder.exists() {
+            bail!("{} exists and is not a cw workspace", folder.display());
+        }
+        if let Err(error) = fetch(&repo.hub, &base) {
+            eprintln!(
+                "cw: working from the last fetched origin/{base}, since fetching failed: {error:#}"
+            );
+        }
+        add_worktree(
+            repo,
+            folder,
+            &format!("{BRANCH_PREFIX}{slug}"),
+            &format!("origin/{base}"),
+        )?;
+    }
+    let git_dir = match unfinished {
+        Some(git_dir) => git_dir,
+        None => PathBuf::from(run_in(
+            folder,
+            &["rev-parse", "--path-format=absolute", "--git-dir"],
+        )?),
+    };
+    let meta = Meta {
+        name,
+        slug,
+        session,
+        number: free_number(repo, config, folder)?,
         base,
         land_error: None,
     };
     write_meta(&git_dir, &meta)?;
-    let workspace = Workspace {
-        folder,
+    Ok(Workspace {
+        folder: folder.to_path_buf(),
         git_dir,
         meta,
-    };
+    })
+}
+
+// A cw new cut off between git worktree add and writing cw.json leaves a worktree to adopt.
+fn unfinished_git_dir(repo: &Repo, folder: &Path) -> Option<PathBuf> {
+    let pointer = std::fs::read_to_string(folder.join(".git")).ok()?;
+    let git_dir = PathBuf::from(pointer.trim_end().strip_prefix("gitdir: ")?);
+    let ours = git_dir.starts_with(repo.common_dir.join("worktrees"));
+    (ours && !git_dir.join(META_FILE).exists()).then_some(git_dir)
+}
+
+fn finish(repo: &Repo, config: &Config, workspace: &Workspace) -> Result<()> {
     let mut checkouts = vec![repo.hub.clone()];
     checkouts.extend(
         all(repo)?
@@ -243,17 +366,18 @@ pub fn new(repo: &Repo, config: &Config, name: &str) -> Result<Made> {
     }
     copy_env_files(&repo.hub, &workspace.folder, config)?;
     exclude_injected_files(repo, config)?;
-    inject_env_lines(&workspace, config)?;
+    inject_env_lines(workspace, config)?;
     allow_direnv(&workspace.folder);
     index::record(
         &workspace.folder,
         index::Entry {
             hub: repo.hub.clone(),
-            name: name.to_string(),
-            number,
+            name: workspace.meta.name.clone(),
+            slug: Some(workspace.meta.slug.clone()),
+            number: workspace.meta.number,
+            session: workspace.meta.session.clone(),
         },
-    )?;
-    Ok(Made::of(&workspace, true))
+    )
 }
 
 fn free_number(repo: &Repo, config: &Config, folder: &Path) -> Result<u32> {

@@ -23,16 +23,22 @@ cw sync                                             # pick up others' landings b
 cw remove                                           # when the session ends; kept if anything is unlanded
 ```
 
-`cw new` is idempotent: the same name returns the same folder, and after the
-workspace was removed it makes it again from the base branch, so a resumed
-session finds its folder where it left it. `cw restore <folder>` does the same
-from the folder path alone, for a tool that only knows a dead session's
-working folder.
+An agent launcher passes the session's id, `cw new <name> --session <id>`, and
+the workspace records it. That session always gets the same folder back, and
+after the workspace was removed cw makes it again there from the base branch,
+so a resumed session finds its folder and its transcripts where it left them.
+A different session given the same name never inherits it, or whatever it
+left unlanded: it gets a fresh workspace, `<name> 2`, `<name> 3` and so on.
+Without `--session`, the name alone picks the workspace. Every `cw new` also
+finishes any setup a cut-off run left undone. `cw restore <folder>` makes a
+removed workspace again from the folder path alone, for a tool that only knows
+a dead session's working folder.
 
 ## Commands
 
 ```
-cw new <name> [--json]          make the workspace for a session, or reuse it; print its folder
+cw new <name> [--session <id>] [--json]
+                                make the workspace for a session, or reuse it; print its folder
 cw restore <folder> [--json]    make a removed workspace again from its old folder
 cw land [-m msg | -F file] [<path>...]
                                 commit the paths, rebase onto origin/<base>, run the gate, push
@@ -71,8 +77,8 @@ several sessions edit at once. It never stashes.
 - A worktree at `<main checkout>-<slug of the name>`, on branch `cw/<slug>`,
   started from `origin/<base>`. It sits beside the main checkout, so tools that
   find shared settings by relative path find them from either.
-- `cw.json` in the worktree's own git folder holds its name, number, base and
-  last land error. The worktree's `.git` file names that folder, so a hook can
+- `cw.json` in the worktree's own git folder holds its name, owning session,
+  number, base and last land error. The worktree's `.git` file names that folder, so a hook can
   tell a workspace apart with shell builtins alone.
 - A number from 1 to `[workspace] max_count` (99), the lowest free, kept across
   `remove` and `restore`. Write it where the project's tools read it with

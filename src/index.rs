@@ -1,3 +1,4 @@
+use crate::slug::slugify;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -8,7 +9,17 @@ use std::path::{Path, PathBuf};
 pub struct Entry {
     pub hub: PathBuf,
     pub name: String,
+    #[serde(default)]
+    pub slug: Option<String>,
     pub number: u32,
+    #[serde(default)]
+    pub session: Option<String>,
+}
+
+impl Entry {
+    pub fn slug(&self) -> String {
+        self.slug.clone().unwrap_or_else(|| slugify(&self.name))
+    }
 }
 
 type Index = BTreeMap<PathBuf, Entry>;
@@ -57,4 +68,10 @@ pub fn lookup(folder: &Path) -> Result<Option<Entry>> {
 
 pub fn all() -> Result<Index> {
     read(&state_dir()?)
+}
+
+pub fn owned_by(hub: &Path, session: &str) -> Result<Option<(PathBuf, Entry)>> {
+    Ok(all()?
+        .into_iter()
+        .find(|(_, entry)| entry.hub == hub && entry.session.as_deref() == Some(session)))
 }
