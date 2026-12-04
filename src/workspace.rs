@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::File;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -230,11 +231,18 @@ pub fn new(repo: &Repo, config: &Config, name: &str) -> Result<Made> {
         git_dir,
         meta,
     };
-    let cloned = warm::clone_paths(&repo.hub, &workspace.folder, &config.warm.clone)?;
-    if !cloned.is_empty() {
-        eprintln!("cw: cloned {} from the main checkout", cloned.join(", "));
+    let mut checkouts = vec![repo.hub.clone()];
+    checkouts.extend(
+        all(repo)?
+            .into_iter()
+            .map(|other| other.folder)
+            .filter(|other| *other != workspace.folder),
+    );
+    for cloned in warm::clone_paths(&checkouts, &workspace.folder, &config.warm.clone)? {
+        eprintln!("cw: cloned {} from {}", cloned.path, cloned.from.display());
     }
     copy_env_files(&repo.hub, &workspace.folder, config)?;
+    exclude_injected_files(repo, config)?;
     inject_env_lines(&workspace, config)?;
     allow_direnv(&workspace.folder);
     index::record(
@@ -319,6 +327,31 @@ fn copy_env_files(hub: &Path, folder: &Path, config: &Config) -> Result<()> {
         }
         std::fs::copy(&source, &destination)
             .with_context(|| format!("copying {} into the workspace", source.display()))?;
+    }
+    Ok(())
+}
+
+fn exclude_injected_files(repo: &Repo, config: &Config) -> Result<()> {
+    let path = repo.common_dir.join("info/exclude");
+    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut changed = false;
+    for inject in &config.env.inject {
+        let pattern = format!("/{}", inject.file.trim_start_matches('/'));
+        if text.lines().any(|line| line == pattern) {
+            continue;
+        }
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&pattern);
+        text.push('\n');
+        changed = true;
+    }
+    if changed {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(())
 }
@@ -424,8 +457,58 @@ pub fn remove(repo: &Repo, workspaces: &[Workspace], dry_run: bool) -> Result<Ou
     Ok(outcome)
 }
 
+const REMOVED_MARK: &str = ".cw-removed-";
+
+// Deleting a cloned build folder takes seconds, and a hook that runs remove
+// can be killed partway; a rename leaves no half-deleted workspace behind.
 fn remove_worktree(repo: &Repo, workspace: &Workspace) -> Result<()> {
-    repo.hub_git(&["worktree", "remove", &workspace.folder.to_string_lossy()])?;
+    let folder_name = workspace
+        .folder
+        .file_name()
+        .context("the workspace has no folder name")?
+        .to_string_lossy();
+    let doomed = workspace.folder.with_file_name(format!(
+        ".{folder_name}{REMOVED_MARK}{}",
+        std::process::id()
+    ));
+    std::fs::rename(&workspace.folder, &doomed)
+        .with_context(|| format!("moving {} aside", workspace.folder.display()))?;
+    repo.hub_git(&["worktree", "prune"])?;
     repo.hub_git(&["branch", "--quiet", "-D", &workspace.branch()])?;
+    delete_in_background(&doomed)
+}
+
+fn delete_in_background(path: &Path) -> Result<()> {
+    let status = std::process::Command::new("sh")
+        .args(["-c", "rm -rf -- \"$1\" </dev/null >/dev/null 2>&1 &", "sh"])
+        .arg(path)
+        .process_group(0)
+        .status()
+        .context("starting the background delete")?;
+    anyhow::ensure!(
+        status.success(),
+        "the background delete exited with {status}"
+    );
+    Ok(())
+}
+
+pub fn sweep_removed(repo: &Repo) -> Result<()> {
+    let parent = repo
+        .hub
+        .parent()
+        .context("the main checkout has no parent folder")?;
+    let prefix = format!(
+        ".{}-",
+        repo.hub
+            .file_name()
+            .context("the main checkout has no folder name")?
+            .to_string_lossy()
+    );
+    for entry in std::fs::read_dir(parent)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(&prefix) && name.contains(REMOVED_MARK) {
+            delete_in_background(&entry.path())?;
+        }
+    }
     Ok(())
 }

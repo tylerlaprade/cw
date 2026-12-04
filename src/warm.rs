@@ -1,18 +1,28 @@
 use anyhow::{Context, Result};
 use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const CARGO_LOCK_FILE: &str = ".cargo-lock";
 const CARGO_LOCK_DEPTH: usize = 3;
+const FRESHNESS_DEPTH: usize = 2;
 
-pub fn clone_paths(hub: &Path, folder: &Path, paths: &[String]) -> Result<Vec<String>> {
+pub struct Cloned {
+    pub path: String,
+    pub from: PathBuf,
+}
+
+pub fn clone_paths(checkouts: &[PathBuf], folder: &Path, paths: &[String]) -> Result<Vec<Cloned>> {
     let mut cloned = Vec::new();
     for relative in paths {
-        let source = hub.join(relative);
         let destination = folder.join(relative);
-        if !source.exists() || destination.exists() {
+        if destination.exists() {
             continue;
         }
+        let Some(from) = freshest(checkouts, relative) else {
+            continue;
+        };
+        let source = from.join(relative);
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
@@ -21,9 +31,45 @@ pub fn clone_paths(hub: &Path, folder: &Path, paths: &[String]) -> Result<Vec<St
         clone_tree(&source, &destination)
             .with_context(|| format!("cloning {} into the workspace", source.display()))?;
         drop(locks);
-        cloned.push(relative.clone());
+        cloned.push(Cloned {
+            path: relative.clone(),
+            from: from.clone(),
+        });
     }
     Ok(cloned)
+}
+
+fn freshest<'a>(checkouts: &'a [PathBuf], relative: &str) -> Option<&'a PathBuf> {
+    checkouts
+        .iter()
+        .filter_map(|checkout| last_changed(&checkout.join(relative)).map(|time| (time, checkout)))
+        .max_by_key(|(time, _)| *time)
+        .map(|(_, checkout)| checkout)
+}
+
+fn last_changed(path: &Path) -> Option<SystemTime> {
+    let mut latest = std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()?;
+    newest_below(path, FRESHNESS_DEPTH, &mut latest);
+    Some(latest)
+}
+
+fn newest_below(dir: &Path, depth: usize, latest: &mut SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if let Ok(modified) = entry.metadata().and_then(|meta| meta.modified()) {
+            *latest = (*latest).max(modified);
+        }
+        if depth > 1 {
+            newest_below(&entry.path(), depth - 1, latest);
+        }
+    }
 }
 
 // A build running in the source while it is cloned could leave a fingerprint newer than its artifact.
@@ -99,25 +145,41 @@ fn clone_tree(source: &Path, destination: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{clone_paths, find_cargo_locks};
+    use std::fs::{File, FileTimes};
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
 
-    #[test]
-    fn clones_present_paths_and_skips_missing_ones() {
-        let hub = tempfile::tempdir().unwrap();
-        let folder = tempfile::tempdir().unwrap();
-        let build = hub.path().join("target/debug");
+    fn build_folder(checkout: &Path, binary: &str, age: Duration) {
+        let build = checkout.join("target/debug");
         std::fs::create_dir_all(&build).unwrap();
         std::fs::write(build.join(".cargo-lock"), "").unwrap();
-        std::fs::write(build.join("app"), "binary").unwrap();
+        std::fs::write(build.join("app"), binary).unwrap();
+        let then = FileTimes::new().set_modified(SystemTime::now() - age);
+        for dir in [checkout.join("target"), build] {
+            File::open(dir).unwrap().set_times(then).unwrap();
+        }
+    }
+
+    #[test]
+    fn clones_each_path_from_its_freshest_copy_and_skips_missing_ones() {
+        let hub = tempfile::tempdir().unwrap();
+        let busy = tempfile::tempdir().unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        build_folder(hub.path(), "stale", Duration::from_secs(3600));
+        build_folder(busy.path(), "fresh", Duration::from_secs(60));
+        let checkouts = [hub.path().to_path_buf(), busy.path().to_path_buf()];
         let cloned = clone_paths(
-            hub.path(),
+            &checkouts,
             folder.path(),
             &["target".into(), "web/node_modules".into()],
         )
         .unwrap();
-        assert_eq!(cloned, ["target"]);
+        assert_eq!(cloned.len(), 1);
+        assert_eq!(cloned[0].path, "target");
+        assert_eq!(cloned[0].from, busy.path());
         assert_eq!(
             std::fs::read_to_string(folder.path().join("target/debug/app")).unwrap(),
-            "binary"
+            "fresh"
         );
         assert!(!folder.path().join("web").exists());
     }

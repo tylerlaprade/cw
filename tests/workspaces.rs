@@ -426,6 +426,71 @@ fn remove_keeps_unlanded_or_occupied_work_and_restore_brings_it_back() {
     );
 }
 
+fn wait_until_gone(path: &Path) -> bool {
+    for _ in 0..100 {
+        if !path.exists() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    false
+}
+
+#[test]
+fn remove_with_an_untracked_file_leaves_every_tracked_file() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("scratch left");
+    std::fs::write(workspace.join("notes.txt"), "mine\n").unwrap();
+
+    let kept = fixture.cw(&workspace, &["remove"]);
+    assert_code(&kept, 3);
+    assert!(stdout(&kept).contains("notes.txt"));
+    assert_eq!(
+        fixture.git(&workspace, &["status", "--porcelain"]),
+        "?? notes.txt"
+    );
+    assert!(workspace.join("shared.txt").is_file());
+}
+
+#[test]
+fn removal_unregisters_the_worktree_at_once_and_cleanup_sweeps_leftovers() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("gone");
+    assert_success(&fixture.cw(&workspace, &["remove"]));
+    assert!(!workspace.exists());
+    assert!(
+        !fixture
+            .git(&fixture.hub, &["worktree", "list"])
+            .contains("Hub-gone")
+    );
+
+    let leftover = fixture.hub.with_file_name(".Hub-old.cw-removed-1");
+    std::fs::create_dir_all(leftover.join("target")).unwrap();
+    assert_success(&fixture.cw(&fixture.hub, &["cleanup"]));
+    assert!(wait_until_gone(&leftover));
+    let parent = fixture.hub.parent().unwrap();
+    let removed: Vec<_> = std::fs::read_dir(parent)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().contains(".cw-removed-"))
+        .map(|entry| entry.path())
+        .collect();
+    assert!(removed.iter().all(|path| wait_until_gone(path)));
+}
+
+#[test]
+fn files_cw_writes_never_count_as_edits() {
+    let fixture = Fixture::new("[[env.inject]]\nfile = \"ports.env\"\nline = \"OFFSET={n}\"\n");
+    let workspace = fixture.new_workspace("ported");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("ports.env")).unwrap(),
+        "OFFSET=1\n"
+    );
+    let status = fixture.status(&workspace);
+    assert_eq!(status["untracked"].as_array().unwrap().len(), 0);
+    assert_success(&fixture.cw(&workspace, &["remove"]));
+}
+
 #[test]
 fn list_all_covers_every_hub_cw_has_seen() {
     let fixture = Fixture::new("");
