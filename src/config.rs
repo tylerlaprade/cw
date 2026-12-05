@@ -14,6 +14,7 @@ pub struct Config {
     pub warm: WarmConfig,
     pub env: EnvConfig,
     pub land: LandConfig,
+    pub remove: RemoveConfig,
     #[serde(skip)]
     source: Option<PathBuf>,
 }
@@ -49,6 +50,12 @@ pub struct Inject {
 #[serde(deny_unknown_fields, default)]
 pub struct LandConfig {
     pub gate: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RemoveConfig {
+    pub rebuildable: Vec<String>,
 }
 
 impl Config {

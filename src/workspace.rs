@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::git::{Repo, changes, fetch, has_commit, is_ancestor, run_in};
 use crate::procs::CwdTable;
 use crate::slug::slugify;
-use crate::{index, warm};
+use crate::{archive, index, warm};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -419,7 +419,7 @@ fn add_worktree(repo: &Repo, folder: &Path, branch: &str, upstream: &str) -> Res
     Ok(())
 }
 
-fn env_files(hub: &Path, config: &Config) -> Vec<String> {
+pub fn env_files(hub: &Path, config: &Config) -> Vec<String> {
     if !config.env.copy.is_empty() {
         return config.env.copy.clone();
     }
@@ -561,22 +561,35 @@ pub fn unlanded_count(workspace: &Workspace) -> Result<usize> {
         .unwrap_or(0))
 }
 
-pub fn remove(repo: &Repo, workspaces: &[Workspace], dry_run: bool) -> Result<Outcome> {
+pub fn remove(
+    repo: &Repo,
+    config: &Config,
+    workspaces: &[Workspace],
+    dry_run: bool,
+) -> Result<Outcome> {
     let table = CwdTable::read()?;
     let mut outcome = Outcome::Done;
     for workspace in workspaces {
         let folder = workspace.folder.display();
-        match verdict(workspace, &table)? {
-            Verdict::Keep(reason) => {
-                println!("kept {folder}: {reason}");
-                outcome = Outcome::Kept;
-            }
-            Verdict::Removable if dry_run => println!("would remove {folder}"),
-            Verdict::Removable => {
-                remove_worktree(repo, workspace)?;
-                println!("removed {folder}");
-            }
+        if let Verdict::Keep(reason) = verdict(workspace, &table)? {
+            println!("kept {folder}: {reason}");
+            outcome = Outcome::Kept;
+            continue;
         }
+        let keep = archive::ignored_to_keep(&repo.hub, workspace, config)?;
+        if dry_run {
+            println!("would remove {folder}");
+            if !keep.is_empty() {
+                println!("  and first archive {}", keep.join(", "));
+            }
+            continue;
+        }
+        if !keep.is_empty() {
+            let archived = archive::store(workspace, &keep)?;
+            println!("archived {} into {}", keep.join(", "), archived.display());
+        }
+        remove_worktree(repo, workspace)?;
+        println!("removed {folder}");
     }
     Ok(outcome)
 }

@@ -162,12 +162,12 @@ pub fn run(cli: Cli) -> Result<Outcome> {
         Command::Remove { names, dry_run } => {
             let repo = Repo::discover(&start)?;
             let targets = workspace::targets(&repo, &names)?;
-            workspace::remove(&repo, &targets, dry_run)
+            workspace::remove(&repo, &Config::load(&repo)?, &targets, dry_run)
         }
         Command::Cleanup { dry_run } => {
             let repo = Repo::discover(&start)?;
             let targets = workspace::all(&repo)?;
-            workspace::remove(&repo, &targets, dry_run)?;
+            workspace::remove(&repo, &Config::load(&repo)?, &targets, dry_run)?;
             if !dry_run {
                 repo.hub_git(&["worktree", "prune"])?;
                 workspace::sweep_removed(&repo)?;

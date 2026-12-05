@@ -24,7 +24,7 @@ impl Entry {
 
 type Index = BTreeMap<PathBuf, Entry>;
 
-fn state_dir() -> Result<PathBuf> {
+pub fn state_dir() -> Result<PathBuf> {
     let base = match std::env::var_os("XDG_STATE_HOME") {
         Some(dir) if !dir.is_empty() => PathBuf::from(dir),
         _ => {

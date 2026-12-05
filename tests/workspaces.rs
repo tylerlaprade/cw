@@ -40,7 +40,7 @@ impl Fixture {
         );
         std::fs::write(
             fixture.hub.join(".gitignore"),
-            "target/\n.envrc.local\n.env.local\n",
+            "target/\n.envrc.local\n.env.local\n*.log\ncache/\n",
         )
         .unwrap();
         std::fs::write(fixture.hub.join("shared.txt"), "one\ntwo\nthree\n").unwrap();
@@ -476,6 +476,56 @@ fn removal_unregisters_the_worktree_at_once_and_cleanup_sweeps_leftovers() {
         .map(|entry| entry.path())
         .collect();
     assert!(removed.iter().all(|path| wait_until_gone(path)));
+}
+
+#[test]
+fn removal_archives_ignored_files_except_rebuildable_ones() {
+    let fixture = Fixture::new(&format!("{PORTS}[remove]\nrebuildable = [\"cache\"]\n"));
+    std::fs::create_dir_all(fixture.hub.join("target/debug")).unwrap();
+    std::fs::write(fixture.hub.join("target/debug/app"), "built").unwrap();
+    std::fs::write(fixture.hub.join(".env.local"), "SECRET=1\n").unwrap();
+    let kept_copy = fixture.new_workspace("kept copy");
+    let workspace = fixture.new_workspace("history");
+    std::fs::write(workspace.join("run.log"), "what happened\n").unwrap();
+    std::fs::create_dir_all(workspace.join("sub")).unwrap();
+    std::fs::write(workspace.join("sub/deep.log"), "deeper\n").unwrap();
+    std::fs::create_dir_all(workspace.join("cache")).unwrap();
+    std::fs::write(workspace.join("cache/blob"), "rebuildable\n").unwrap();
+    std::fs::write(workspace.join(".env.local"), "SECRET=2\n").unwrap();
+
+    let removed = fixture.cw(&workspace, &["remove"]);
+    assert_success(&removed);
+    let report = stdout(&removed);
+    let archive_root = fixture.home.join("state/cw/archive/Hub-history");
+    let stamps: Vec<PathBuf> = std::fs::read_dir(&archive_root)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(stamps.len(), 1);
+    let archived = &stamps[0];
+    assert!(
+        report.contains(&archived.to_string_lossy().to_string()),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(archived.join("run.log")).unwrap(),
+        "what happened\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(archived.join("sub/deep.log")).unwrap(),
+        "deeper\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(archived.join(".env.local")).unwrap(),
+        "SECRET=2\n"
+    );
+    for skipped in ["cache", "target", ".envrc.local"] {
+        assert!(!archived.join(skipped).exists(), "{skipped} was archived");
+    }
+
+    assert_success(&fixture.cw(&kept_copy, &["remove"]));
+    assert!(!fixture.home.join("state/cw/archive/Hub-kept-copy").exists());
 }
 
 #[test]

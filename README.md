@@ -98,8 +98,19 @@ several sessions edit at once. It never stashes.
   which `restore` and `list --all` read.
 
 `cw remove` keeps a workspace with uncommitted edits, unlanded commits, or a
-process other than its own callers working inside it, and says which. It
-deletes the worktree and its branch, never anything outside them.
+process working inside it, and says which. Run from inside the workspace, as
+a session's own exit hook runs it, the session's processes don't count; a
+shell left idle in a finished session's tab never counts. It reads every
+process from the kernel, root's included, so a shell running something
+another user owns still counts.
+
+Before it removes a workspace, `cw remove` moves the files git ignores into
+`~/.local/state/cw/archive/<folder>/<UTC time>/` and prints where: logs,
+notes, a local database, anything a session made that git doesn't track.
+It skips only what can be made again: the `[warm] clone` paths, files cw
+wrote, env files still identical to the main checkout's, and the paths in
+`[remove] rebuildable`. Then it deletes the worktree and its branch, never
+anything outside them.
 
 ## Configuration
 
@@ -122,6 +133,9 @@ line = "export WS_OFFSET={n}"  # {n}, {name} and {slug} are filled in
 
 [land]
 gate = "bin/land-gate"        # run with sh -c in the workspace
+
+[remove]
+rebuildable = [".ruff_cache", "__pycache__"]  # a bare name matches that folder anywhere
 ```
 
 ## License
