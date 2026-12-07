@@ -315,6 +315,15 @@ fn make_commit(folder: &Path, commit: &Commit) -> Result<bool> {
     }
     git_commit.arg("--").args(&commit.paths);
     if git_commit.status()?.success() {
+        // A pre-commit hook that formats a path stages it in the temporary index of a
+        // `commit -- <paths>`, so the real index keeps the unformatted version.
+        let resynced = command(folder)
+            .args(["add", "-A", "--"])
+            .args(&commit.paths)
+            .output()?;
+        if !resynced.status.success() {
+            bail!("git add after the commit failed: {}", stderr_of(&resynced));
+        }
         Ok(true)
     } else {
         println!("git commit failed, so nothing landed");

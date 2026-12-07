@@ -633,3 +633,23 @@ fn land_outside_a_workspace_explains_itself() {
     assert_code(&output, 2);
     assert!(String::from_utf8_lossy(&output.stderr).contains("runs inside a workspace"));
 }
+
+#[test]
+fn a_pre_commit_hook_that_rewrites_a_new_file_still_lands() {
+    let fixture = Fixture::new("");
+    let hooks = fixture.hub.join(".git/hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    let hook = hooks.join("pre-commit");
+    std::fs::write(
+        &hook,
+        "#!/bin/sh\nprintf 'a, formatted\\n' > a.txt\ngit add a.txt\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let workspace = fixture.new_workspace("formatted");
+    std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
+
+    assert_success(&fixture.cw(&workspace, &["land", "-m", "add a", "a.txt"]));
+    assert_eq!(fixture.origin_subjects(), ["add a", "start"]);
+    assert_eq!(fixture.git(&workspace, &["status", "--porcelain"]), "");
+}
