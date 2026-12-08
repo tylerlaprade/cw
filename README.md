@@ -43,7 +43,9 @@ cw restore <folder> [--json]    make a removed workspace again from its old fold
 cw land [-m msg | -F file] [<path>...]
                                 commit the paths, rebase onto origin/<base>, run the gate, push
 cw sync                         bring the tree up to origin/<base> without touching uncommitted edits
-cw status [--json]              this workspace's unlanded commits, uncommitted edits, last failed land
+cw hold <reason>                record why the current commits are waiting to land
+cw unhold                       release a hold without landing
+cw status [--json]              this workspace's unlanded commits, uncommitted edits, hold, last failed land
 cw list [--all] [--json]        this repository's workspaces, or every workspace cw made on this machine
 cw remove [<name>...] [--dry-run]
                                 remove workspaces whose work has all landed and that nobody is in
@@ -56,6 +58,12 @@ cw config                       print the effective configuration
 that remove kept.
 
 ## Landing
+
+When someone needs to try or approve the current commits before they land,
+run `cw hold "waiting for a playtest"`. The hold appears in status and list
+as `land_hold`, applies to the commits recorded at that point and follows them
+through `cw sync`. Run `cw hold` again to include new or rewritten commits.
+`cw unhold` releases the hold, and a successful `cw land` clears it.
 
 `cw land` needs a clean tree apart from the paths it is given, so the gate
 builds exactly what lands. It commits those paths, fetches origin, rebases onto

@@ -24,8 +24,9 @@ fn stderr_of(output: &Output) -> String {
 }
 
 pub fn sync(repo: &Repo, config: &Config) -> Result<Outcome> {
-    let base = match workspace::current(repo)? {
-        Some(workspace) => workspace.meta.base,
+    let mut workspace = workspace::current(repo)?;
+    let base = match &workspace {
+        Some(workspace) => workspace.meta.base.clone(),
         None => config.base_branch(repo)?,
     };
     let upstream = format!("origin/{base}");
@@ -45,6 +46,11 @@ pub fn sync(repo: &Repo, config: &Config) -> Result<Outcome> {
             .args(["merge", "--ff-only", "--quiet", &upstream])
             .output()?;
         if output.status.success() {
+            if let Some(workspace) = &mut workspace
+                && workspace.meta.land_hold.is_some()
+            {
+                workspace.release_land_hold()?;
+            }
             println!("fast-forwarded to {upstream}");
             return Ok(Outcome::Done);
         }
@@ -55,10 +61,10 @@ pub fn sync(repo: &Repo, config: &Config) -> Result<Outcome> {
         println!("commit the edits git names (or land them), then run cw sync again");
         return Ok(Outcome::Failed);
     }
-    replay_onto(repo, &upstream)
+    replay_onto(repo, &upstream, workspace.as_mut())
 }
 
-fn replay_onto(repo: &Repo, upstream: &str) -> Result<Outcome> {
+fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -> Result<Outcome> {
     let branch = repo
         .git(&["symbolic-ref", "--quiet", "--short", "HEAD"])
         .context("HEAD is detached, and cw sync needs a branch to move")?;
@@ -74,7 +80,7 @@ fn replay_onto(repo: &Repo, upstream: &str) -> Result<Outcome> {
         &format!("{upstream}...{old}"),
     ])?;
     let mut new = repo.git(&["rev-parse", upstream])?;
-    let mut replayed = 0;
+    let mut replayed = std::collections::HashMap::new();
     let mut already_there = Vec::new();
     for line in marked.lines() {
         let (mark, commit) = line.split_at(1);
@@ -85,7 +91,7 @@ fn replay_onto(repo: &Repo, upstream: &str) -> Result<Outcome> {
                 Replay::Onto(next) if next == new => already_there.push(commit),
                 Replay::Onto(next) => {
                     new = next;
-                    replayed += 1;
+                    replayed.insert(commit, new.clone());
                 }
                 Replay::Conflict(files) => {
                     report_conflict(repo, upstream, commit, &files)?;
@@ -125,6 +131,11 @@ fn replay_onto(repo: &Repo, upstream: &str) -> Result<Outcome> {
         );
         return Ok(Outcome::Failed);
     }
+    if let Some(workspace) = workspace
+        && workspace.meta.land_hold.is_some()
+    {
+        workspace.replay_land_hold(&replayed)?;
+    }
     if already_there.is_empty() {
         println!("replayed this branch's unpushed commits onto {upstream}");
         return Ok(Outcome::Done);
@@ -132,13 +143,14 @@ fn replay_onto(repo: &Repo, upstream: &str) -> Result<Outcome> {
     let mut listing = vec!["log", "--no-walk", "--format=  %h %s"];
     listing.extend(&already_there);
     let dropped = repo.git(&listing)?;
-    if replayed == 0 {
+    if replayed.is_empty() {
         println!(
             "{upstream} already has every commit here, so this branch moved to it:\n{dropped}"
         );
     } else {
         println!(
-            "replayed {replayed} commit(s) onto {upstream} and dropped these, which it already has:\n{dropped}"
+            "replayed {} commit(s) onto {upstream} and dropped these, which it already has:\n{dropped}",
+            replayed.len()
         );
     }
     Ok(Outcome::Done)
@@ -309,7 +321,7 @@ fn onto_upstream(workspace: &mut Workspace) -> Result<Base> {
         return Ok(Base::Stop(Outcome::Failed));
     }
     if is_ancestor(&folder, "HEAD", &upstream)? {
-        workspace.clear_land_error()?;
+        workspace.finish_land()?;
         println!("nothing to land: everything here is on {upstream}");
         return Ok(Base::Stop(Outcome::Done));
     }
@@ -377,7 +389,7 @@ fn push(workspace: &mut Workspace) -> Result<Option<Outcome>> {
         ])
         .output()?;
     if pushed.status.success() {
-        workspace.clear_land_error()?;
+        workspace.finish_land()?;
         println!("landed on {upstream}:\n{landing}");
         return Ok(Some(Outcome::Done));
     }

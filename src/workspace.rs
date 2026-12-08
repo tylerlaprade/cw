@@ -24,6 +24,14 @@ pub struct Meta {
     pub number: u32,
     pub base: String,
     pub land_error: Option<LandError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub land_hold: Option<LandHold>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct LandHold {
+    pub commits: Vec<String>,
+    pub reason: String,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -66,20 +74,78 @@ impl Workspace {
         format!("origin/{}", self.meta.base)
     }
 
-    pub fn record_land_error(&mut self, step: LandStep, message: &str) -> Result<()> {
-        self.meta.land_error = Some(LandError {
-            step,
-            message: message.to_string(),
-            at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
-        });
-        write_meta(&self.git_dir, &self.meta)
+    fn update_meta(&mut self, change: impl FnOnce(&mut Meta)) -> Result<()> {
+        let lock = File::options()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.git_dir.join("cw-meta.lock"))?;
+        lock.lock().context("locking this workspace's metadata")?;
+        let mut meta = read_meta(&self.git_dir)?.context("workspace metadata went away")?;
+        change(&mut meta);
+        write_meta(&self.git_dir, &meta)?;
+        self.meta = meta;
+        Ok(())
     }
 
-    pub fn clear_land_error(&mut self) -> Result<()> {
-        if self.meta.land_error.take().is_some() {
-            write_meta(&self.git_dir, &self.meta)?;
+    pub fn hold_land(&mut self, reason: &str) -> Result<()> {
+        let reason = reason.trim();
+        if reason.is_empty() {
+            bail!("name what the land waits for");
         }
-        Ok(())
+        let revisions = run_in(
+            &self.folder,
+            &["rev-list", &format!("{}..HEAD", self.upstream())],
+        )?;
+        if revisions.is_empty() {
+            bail!("there are no unlanded commits to hold");
+        }
+        self.update_meta(|meta| {
+            meta.land_hold = Some(LandHold {
+                commits: revisions.lines().map(str::to_string).collect(),
+                reason: reason.to_string(),
+            });
+        })
+    }
+
+    pub fn release_land_hold(&mut self) -> Result<()> {
+        self.update_meta(|meta| meta.land_hold = None)
+    }
+
+    pub fn replay_land_hold(
+        &mut self,
+        replayed: &std::collections::HashMap<&str, String>,
+    ) -> Result<()> {
+        self.update_meta(|meta| {
+            if let Some(hold) = &mut meta.land_hold {
+                hold.commits = hold
+                    .commits
+                    .iter()
+                    .filter_map(|commit| replayed.get(commit.as_str()).cloned())
+                    .collect();
+                if hold.commits.is_empty() {
+                    meta.land_hold = None;
+                }
+            }
+        })
+    }
+
+    pub fn record_land_error(&mut self, step: LandStep, message: &str) -> Result<()> {
+        let at = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
+        self.update_meta(|meta| {
+            meta.land_error = Some(LandError {
+                step,
+                message: message.to_string(),
+                at,
+            });
+        })
+    }
+
+    pub fn finish_land(&mut self) -> Result<()> {
+        self.update_meta(|meta| {
+            meta.land_error = None;
+            meta.land_hold = None;
+        })
     }
 }
 
@@ -336,6 +402,7 @@ fn make(repo: &Repo, config: &Config, folder: &Path, identity: Identity) -> Resu
         number: free_number(repo, config, folder)?,
         base,
         land_error: None,
+        land_hold: None,
     };
     write_meta(&git_dir, &meta)?;
     Ok(Workspace {

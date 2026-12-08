@@ -62,6 +62,10 @@ enum Command {
         file: Option<PathBuf>,
         paths: Vec<PathBuf>,
     },
+    /// Record why this workspace's current commits are held from landing.
+    Hold { reason: String },
+    /// Release this workspace's hold without landing.
+    Unhold,
     /// Remove workspaces whose work has all landed and that nobody is in.
     Remove {
         names: Vec<String>,
@@ -158,6 +162,20 @@ pub fn run(cli: Cli) -> Result<Outcome> {
                 paths: paths.iter().map(|path| start.join(path)).collect(),
             };
             land::land(&repo, &Config::load(&repo)?, &commit)
+        }
+        Command::Hold { reason } => {
+            let repo = Repo::discover(&start)?;
+            let mut workspace = workspace::current(&repo)?
+                .context("cw hold runs inside a workspace made by cw new")?;
+            workspace.hold_land(&reason)?;
+            Ok(Outcome::Done)
+        }
+        Command::Unhold => {
+            let repo = Repo::discover(&start)?;
+            let mut workspace = workspace::current(&repo)?
+                .context("cw unhold runs inside a workspace made by cw new")?;
+            workspace.release_land_hold()?;
+            Ok(Outcome::Done)
         }
         Command::Remove { names, dry_run } => {
             let repo = Repo::discover(&start)?;

@@ -21,6 +21,7 @@ pub struct Report {
     untracked: Vec<String>,
     behind: u32,
     land_error: Option<LandError>,
+    land_hold: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -44,6 +45,7 @@ impl Report {
             untracked: Vec::new(),
             behind: 0,
             land_error: None,
+            land_hold: None,
         }
     }
 
@@ -53,7 +55,7 @@ impl Report {
             &workspace.folder,
             &["log", "--format=%H%x1f%s", &format!("{upstream}..HEAD")],
         )?;
-        let unlanded = log
+        let unlanded: Vec<CommitLine> = log
             .lines()
             .filter_map(|line| line.split_once('\u{1f}'))
             .map(|(sha, subject)| CommitLine {
@@ -68,6 +70,17 @@ impl Report {
         .parse()
         .unwrap_or(0);
         let edits = changes(&workspace.folder)?;
+        let land_hold = workspace
+            .meta
+            .land_hold
+            .as_ref()
+            .filter(|hold| {
+                !unlanded.is_empty()
+                    && unlanded
+                        .iter()
+                        .all(|commit| hold.commits.contains(&commit.sha))
+            })
+            .map(|hold| hold.reason.clone());
         Ok(Self {
             workspace: true,
             hub: Some(hub.to_path_buf()),
@@ -81,6 +94,7 @@ impl Report {
             untracked: edits.untracked,
             behind,
             land_error: workspace.meta.land_error.clone(),
+            land_hold,
         })
     }
 
@@ -116,6 +130,9 @@ impl Report {
                     .collect::<Vec<_>>()
                     .join(", ")
             );
+        }
+        if let Some(reason) = &self.land_hold {
+            let _ = writeln!(text, "  land held: {reason}");
         }
         if let Some(error) = &self.land_error {
             let _ = writeln!(

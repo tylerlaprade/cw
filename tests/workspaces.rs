@@ -944,3 +944,73 @@ fn a_pre_commit_hook_that_rewrites_a_new_file_still_lands() {
     assert_eq!(fixture.origin_subjects(), ["add a", "start"]);
     assert_eq!(fixture.git(&workspace, &["status", "--porcelain"]), "");
 }
+
+#[test]
+fn hold_names_the_exact_commits_and_unhold_does_not_land() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("held");
+    assert_code(&fixture.cw(&workspace, &["hold", "wait for review"]), 2);
+    assert_code(&fixture.cw(&fixture.hub, &["hold", "wait for review"]), 2);
+    fixture.git(&workspace, &["commit", "--allow-empty", "-m", "prototype"]);
+    assert_code(&fixture.cw(&workspace, &["hold", " "]), 2);
+    assert_success(&fixture.cw(&workspace, &["hold", "wait for review"]));
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait for review");
+    assert!(stdout(&fixture.cw(&workspace, &["status"])).contains("land held: wait for review"));
+    let listed = fixture.cw(&fixture.hub, &["list", "--all", "--json"]);
+    assert_success(&listed);
+    let listed: Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    assert_eq!(listed[0]["land_hold"], "wait for review");
+
+    fixture.git(&workspace, &["commit", "--allow-empty", "-m", "unreviewed"]);
+    assert!(fixture.status(&workspace)["land_hold"].is_null());
+    assert_success(&fixture.cw(&workspace, &["hold", "wait for both changes"]));
+    assert_eq!(
+        fixture.status(&workspace)["land_hold"],
+        "wait for both changes"
+    );
+    assert_success(&fixture.cw(&workspace, &["unhold"]));
+    assert!(fixture.status(&workspace)["land_hold"].is_null());
+    assert_eq!(fixture.origin_subjects(), ["start"]);
+}
+
+#[test]
+fn syncing_preserves_replayed_held_commits_and_landing_clears_the_hold() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("held");
+    std::fs::write(workspace.join("prototype.txt"), "first pass\n").unwrap();
+    fixture.git(&workspace, &["add", "prototype.txt"]);
+    fixture.git(&workspace, &["commit", "-m", "prototype"]);
+    assert_success(&fixture.cw(&workspace, &["hold", "wait for review"]));
+
+    fixture.push_from_elsewhere("upstream.txt", "change\n", "another change");
+    assert_success(&fixture.cw(&workspace, &["sync"]));
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait for review");
+
+    assert_success(&fixture.cw(&workspace, &["land"]));
+    assert!(fixture.status(&workspace)["land_hold"].is_null());
+    fixture.git(&workspace, &["commit", "--allow-empty", "-m", "new work"]);
+    assert!(fixture.status(&workspace)["land_hold"].is_null());
+    assert_eq!(
+        fixture.origin_subjects(),
+        ["prototype", "another change", "start"]
+    );
+}
+
+#[test]
+fn a_hold_expires_when_sync_finds_the_change_already_landed() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("held");
+    std::fs::write(workspace.join("prototype.txt"), "same patch\n").unwrap();
+    fixture.git(&workspace, &["add", "prototype.txt"]);
+    fixture.git(&workspace, &["commit", "-m", "prototype"]);
+    assert_success(&fixture.cw(&workspace, &["hold", "wait for review"]));
+
+    fixture.push_from_elsewhere("prototype.txt", "same patch\n", "same change");
+    assert_success(&fixture.cw(&workspace, &["sync"]));
+    assert!(fixture.status(&workspace)["land_hold"].is_null());
+    fixture.git(
+        &workspace,
+        &["commit", "--allow-empty", "-m", "different work"],
+    );
+    assert!(fixture.status(&workspace)["land_hold"].is_null());
+}
