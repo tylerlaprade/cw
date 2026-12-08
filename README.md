@@ -60,11 +60,27 @@ that remove kept.
 `cw land` needs a clean tree apart from the paths it is given, so the gate
 builds exactly what lands. It commits those paths, fetches origin, rebases onto
 `origin/<base>`, runs `[land] gate` with `CW_LAND_BASE` set to the commit it
-lands on, and pushes `HEAD` to `<base>`. When someone else lands first, it
-rebases and runs the gate again. A conflict stops the rebase where git left
-it: resolve the files, `git add` them, and run `cw land` again. A failed land
-is recorded, and `cw status --json` shows it as `land_error` until a land
-succeeds.
+lands on, and pushes `HEAD` to `<base>`.
+
+Gates run side by side, but lands push in turn. To push, a land takes the
+repository's land lock, `cw-land.lock` in the git folder that every workspace
+and the main checkout share, and waits while another land holds it, naming
+that land. Holding it, the land fetches; if origin is still the commit its
+gate passed on, it pushes. If someone else landed first, it rebases and runs
+the gate again before it pushes, still holding the lock, so no other land
+here can push in between. Only a push made without cw can beat it then, and
+it repeats for each one until its push goes through. A failed gate, a
+conflict or a failed push lets the lock go, as does a killed land, since the
+kernel drops the lock with its process.
+
+That second run sets `CW_LAND_PASSED` to the commit whose tree just passed,
+so a gate can check only what others landed since then: the two lands then
+get the checks they would have had landing in the other order. A gate that
+ignores it checks the whole land again.
+
+A conflict stops the rebase where git left it: resolve the files, `git add`
+them, and run `cw land` again. A failed land is recorded, and
+`cw status --json` shows it as `land_error` until a land succeeds.
 
 `cw sync` fast-forwards when the tree has no unpushed commits, which git does
 under uncommitted edits and refuses only when an incoming commit touches an

@@ -6,10 +6,11 @@ use crate::git::{
 use crate::workspace::{self, LandStep, Workspace};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const ATTEMPTS: u32 = 5;
+const LAND_LOCK: &str = "cw-land.lock";
 const PICKED_PREFIX: &str = "(cherry picked from commit ";
 
 pub struct Commit {
@@ -263,57 +264,106 @@ pub fn land(repo: &Repo, config: &Config, commit: &Commit) -> Result<Outcome> {
     if !commit.paths.is_empty() && !make_commit(&folder, commit)? {
         return Ok(Outcome::Failed);
     }
-    for attempt in 1..=ATTEMPTS {
-        if let Some(outcome) = land_once(&mut workspace, config, attempt)? {
+    match onto_upstream(&mut workspace)? {
+        Base::Stop(outcome) => return Ok(outcome),
+        Base::Current | Base::Rebased => {}
+    }
+    if !gate(&mut workspace, config, None)? {
+        return Ok(Outcome::Failed);
+    }
+    let _turn = take_turn(repo, &workspace)?;
+    loop {
+        let passed = run_in(&folder, &["rev-parse", "HEAD"])?;
+        match onto_upstream(&mut workspace)? {
+            Base::Stop(outcome) => return Ok(outcome),
+            Base::Current => {}
+            Base::Rebased => {
+                println!(
+                    "{} moved since the gate ran; checking what it added",
+                    workspace.upstream()
+                );
+                if !gate(&mut workspace, config, Some(&passed))? {
+                    return Ok(Outcome::Failed);
+                }
+            }
+        }
+        if let Some(outcome) = push(&mut workspace)? {
             return Ok(outcome);
         }
     }
-    let message = format!(
-        "{} kept moving through {ATTEMPTS} attempts",
-        workspace.upstream()
-    );
-    workspace.record_land_error(LandStep::Push, &message)?;
-    println!("{message}; run cw land again");
-    Ok(Outcome::Failed)
 }
 
-fn land_once(workspace: &mut Workspace, config: &Config, attempt: u32) -> Result<Option<Outcome>> {
+enum Base {
+    Current,
+    Rebased,
+    Stop(Outcome),
+}
+
+fn onto_upstream(workspace: &mut Workspace) -> Result<Base> {
     let folder = workspace.folder.clone();
-    let base = workspace.meta.base.clone();
     let upstream = workspace.upstream();
-    if let Err(error) = fetch(&folder, &base) {
+    if let Err(error) = fetch(&folder, &workspace.meta.base) {
         let message = format!("fetching {upstream} failed: {error:#}");
         workspace.record_land_error(LandStep::Push, &message)?;
         println!("{message}");
-        return Ok(Some(Outcome::Failed));
+        return Ok(Base::Stop(Outcome::Failed));
     }
     if is_ancestor(&folder, "HEAD", &upstream)? {
         workspace.clear_land_error()?;
         println!("nothing to land: everything here is on {upstream}");
-        return Ok(Some(Outcome::Done));
+        return Ok(Base::Stop(Outcome::Done));
     }
-    if !is_ancestor(&folder, &upstream, "HEAD")? {
-        let rebased = command(&folder)
-            .args(["rebase", "--quiet", &upstream])
-            .output()?;
-        if !rebased.status.success() {
-            let conflicts = unresolved(&folder)?;
-            let message = if conflicts.is_empty() {
-                stderr_of(&rebased)
-            } else {
-                format!("conflicts in {}", conflicts.join(", "))
-            };
-            workspace.record_land_error(LandStep::Rebase, &message)?;
-            println!("rebasing onto {upstream} stopped: {message}");
-            println!("resolve them, git add them, and run cw land again; it continues the rebase");
-            return Ok(Some(Outcome::Failed));
+    if is_ancestor(&folder, &upstream, "HEAD")? {
+        return Ok(Base::Current);
+    }
+    let rebased = command(&folder)
+        .args(["rebase", "--quiet", &upstream])
+        .output()?;
+    if rebased.status.success() {
+        return Ok(Base::Rebased);
+    }
+    let conflicts = unresolved(&folder)?;
+    let message = if conflicts.is_empty() {
+        stderr_of(&rebased)
+    } else {
+        format!("conflicts in {}", conflicts.join(", "))
+    };
+    workspace.record_land_error(LandStep::Rebase, &message)?;
+    println!("rebasing onto {upstream} stopped: {message}");
+    println!("resolve them, git add them, and run cw land again; it continues the rebase");
+    Ok(Base::Stop(Outcome::Failed))
+}
+
+fn take_turn(repo: &Repo, workspace: &Workspace) -> Result<File> {
+    let path = repo.common_dir.join(LAND_LOCK);
+    let turn = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("opening {}", path.display()))?;
+    match turn.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            let holder = std::fs::read_to_string(&path)?;
+            match holder.trim() {
+                "" => println!("waiting for another land to push"),
+                named => println!("waiting for {named} to push"),
+            }
+            turn.lock()
+                .with_context(|| format!("waiting for {}", path.display()))?;
+        }
+        Err(TryLockError::Error(error)) => {
+            return Err(error).with_context(|| format!("locking {}", path.display()));
         }
     }
-    if let Some(gate) = &config.land.gate
-        && !run_gate(workspace, gate, &upstream)?
-    {
-        return Ok(Some(Outcome::Failed));
-    }
+    std::fs::write(&path, format!("the land in {}", workspace.folder.display()))?;
+    Ok(turn)
+}
+
+fn push(workspace: &mut Workspace) -> Result<Option<Outcome>> {
+    let folder = workspace.folder.clone();
+    let upstream = workspace.upstream();
     let landing = run_in(
         &folder,
         &["log", "--format=  %h %s", &format!("{upstream}..HEAD")],
@@ -323,7 +373,7 @@ fn land_once(workspace: &mut Workspace, config: &Config, attempt: u32) -> Result
             "push",
             "--porcelain",
             "origin",
-            &format!("HEAD:refs/heads/{base}"),
+            &format!("HEAD:refs/heads/{}", workspace.meta.base),
         ])
         .output()?;
     if pushed.status.success() {
@@ -337,7 +387,6 @@ fn land_once(workspace: &mut Workspace, config: &Config, attempt: u32) -> Result
         stderr_of(&pushed)
     );
     if report.contains("(fetch first)") || report.contains("(non-fast-forward)") {
-        println!("{upstream} moved while landing (attempt {attempt}); rebasing again");
         return Ok(None);
     }
     let message = report.trim().to_string();
@@ -346,14 +395,22 @@ fn land_once(workspace: &mut Workspace, config: &Config, attempt: u32) -> Result
     Ok(Some(Outcome::Failed))
 }
 
-fn run_gate(workspace: &mut Workspace, gate: &str, upstream: &str) -> Result<bool> {
-    let base_commit = run_in(&workspace.folder, &["rev-parse", upstream])?;
+fn gate(workspace: &mut Workspace, config: &Config, passed: Option<&str>) -> Result<bool> {
+    let Some(gate) = &config.land.gate else {
+        return Ok(true);
+    };
+    let base_commit = run_in(&workspace.folder, &["rev-parse", &workspace.upstream()])?;
     println!("gate: {gate}");
-    let status = Command::new("sh")
-        .args(["-c", gate])
+    let mut run = Command::new("sh");
+    run.args(["-c", gate])
         .current_dir(&workspace.folder)
         .env("CW_LAND_BASE", &base_commit)
-        .env("CW_WORKSPACE", &workspace.folder)
+        .env("CW_WORKSPACE", &workspace.folder);
+    match passed {
+        Some(commit) => run.env("CW_LAND_PASSED", commit),
+        None => run.env_remove("CW_LAND_PASSED"),
+    };
+    let status = run
         .status()
         .with_context(|| format!("starting the gate {gate}"))?;
     if status.success() {

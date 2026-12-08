@@ -324,8 +324,139 @@ fn a_push_race_rebases_and_runs_the_gate_again() {
 
     let output = fixture.cw(&workspace, &["land", "-m", "add a", "a.txt"]);
     assert_success(&output);
-    assert!(stdout(&output).contains("moved while landing"));
+    assert!(stdout(&output).contains("moved since the gate ran"));
     assert_eq!(fixture.origin_subjects(), ["add a", "raced in", "start"]);
+}
+
+fn gate_logging_to(fixture: &Fixture, log: &Path, during_first_gate_of_second: &str) {
+    let gate = fixture.home.join("gate.sh");
+    std::fs::write(
+        &gate,
+        format!(
+            "since=${{CW_LAND_PASSED:-$CW_LAND_BASE}}\nkind=${{CW_LAND_PASSED:+recheck}}\necho \"$(basename \"$CW_WORKSPACE\") ${{kind:-gate}} $(git diff --name-only \"$since\" HEAD | tr '\\n' ' ')\" >> '{log}'\nif [ \"$(basename \"$CW_WORKSPACE\")\" = Hub-second ] && [ -z \"$CW_LAND_PASSED\" ]; then\n{during_first_gate_of_second}\nfi\n",
+            log = log.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.hub.join(".devcli.toml"),
+        format!("[land]\ngate = \"sh '{}'\"\n", gate.display()),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_land_that_loses_the_race_rechecks_only_what_the_winner_added() {
+    let fixture = Fixture::new("");
+    let log = fixture.home.join("gate.log");
+    let first = fixture.hub.with_file_name("Hub-first");
+    gate_logging_to(
+        &fixture,
+        &log,
+        &format!(
+            "'{cw}' -C '{first}' land -m 'add a' a.txt > /dev/null",
+            cw = env!("CARGO_BIN_EXE_cw"),
+            first = first.display()
+        ),
+    );
+    assert_eq!(fixture.new_workspace("first"), first);
+    let second = fixture.new_workspace("second");
+    std::fs::write(first.join("a.txt"), "a\n").unwrap();
+    std::fs::write(second.join("b.txt"), "b\n").unwrap();
+
+    let output = fixture.cw(&second, &["land", "-m", "add b", "b.txt"]);
+    assert_success(&output);
+    assert!(stdout(&output).contains("moved since the gate ran"));
+    assert_eq!(fixture.origin_subjects(), ["add b", "add a", "start"]);
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "Hub-second gate b.txt \nHub-first gate a.txt \nHub-second recheck a.txt \n"
+    );
+}
+
+#[test]
+fn a_killed_land_frees_the_turn_for_the_land_waiting_on_it() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let fixture = Fixture::new("");
+    let holding = fixture.home.join("holding");
+    let elsewhere = fixture.home.join("racer-clone");
+    fixture.git(
+        &fixture.home,
+        &[
+            "clone",
+            "--quiet",
+            &fixture.origin.to_string_lossy(),
+            &elsewhere.to_string_lossy(),
+        ],
+    );
+    let gate = fixture.home.join("gate.sh");
+    std::fs::write(
+        &gate,
+        format!(
+            "[ \"$(basename \"$CW_WORKSPACE\")\" = Hub-holder ] || exit 0\nif [ -n \"$CW_LAND_PASSED\" ]; then touch '{holding}'; exec sleep 600; fi\ncd '{elsewhere}' && echo r > r.txt && git add r.txt && git commit -qm 'raced in' && git push -q origin HEAD:master\n",
+            holding = holding.display(),
+            elsewhere = elsewhere.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.hub.join(".devcli.toml"),
+        format!("[land]\ngate = \"sh '{}'\"\n", gate.display()),
+    )
+    .unwrap();
+    let holder = fixture.new_workspace("holder");
+    let next = fixture.new_workspace("next");
+    std::fs::write(holder.join("a.txt"), "a\n").unwrap();
+    std::fs::write(next.join("b.txt"), "b\n").unwrap();
+
+    let mut holding_land = Command::new(env!("CARGO_BIN_EXE_cw"));
+    holding_land
+        .args(["land", "-m", "add a", "a.txt"])
+        .current_dir(&holder)
+        .stdout(Stdio::null())
+        .process_group(0);
+    fixture.env(&mut holding_land);
+    let mut holding_land = holding_land.spawn().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !holding.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "the holder never reached its re-check"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let mut waiting_land = Command::new(env!("CARGO_BIN_EXE_cw"));
+    waiting_land
+        .args(["land", "-m", "add b", "b.txt"])
+        .current_dir(&next)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    fixture.env(&mut waiting_land);
+    let mut waiting_land = waiting_land.spawn().unwrap();
+    let mut said = BufReader::new(waiting_land.stdout.take().unwrap());
+    let mut heard = String::new();
+    while !heard.contains("waiting for the land in") {
+        assert_ne!(said.read_line(&mut heard).unwrap(), 0, "{heard}");
+    }
+    assert!(heard.contains("Hub-holder"), "{heard}");
+
+    let group = holding_land.id().to_string();
+    let killed = Command::new("kill")
+        .args(["-KILL", &format!("-{group}")])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+    holding_land.wait().unwrap();
+
+    let finished = waiting_land.wait().unwrap();
+    std::io::Read::read_to_string(&mut said, &mut heard).unwrap();
+    assert!(finished.success(), "{heard}");
+    assert_eq!(fixture.origin_subjects(), ["add b", "raced in", "start"]);
 }
 
 #[test]
