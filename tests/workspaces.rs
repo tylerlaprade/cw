@@ -384,6 +384,166 @@ fn sync_in_the_main_checkout_replays_unpushed_commits_without_stashing() {
     );
 }
 
+fn commit_file(fixture: &Fixture, dir: &Path, file: &str, content: &str, message: &str) {
+    std::fs::write(dir.join(file), content).unwrap();
+    fixture.git(dir, &["add", file]);
+    fixture.git(dir, &["commit", "--quiet", "-m", message]);
+}
+
+fn set_executable(path: &Path, executable: bool) {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = if executable { 0o755 } else { 0o644 };
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[test]
+fn sync_drops_commits_origin_already_has_even_when_origin_changed_them_since() {
+    let fixture = Fixture::new("");
+    std::fs::write(fixture.hub.join("wip.txt"), "start\n").unwrap();
+    std::fs::write(fixture.hub.join("tool.sh"), "echo a\n").unwrap();
+    set_executable(&fixture.hub.join("tool.sh"), true);
+    fixture.git(&fixture.hub, &["add", "wip.txt", "tool.sh"]);
+    fixture.git(&fixture.hub, &["commit", "--quiet", "-m", "add tools"]);
+    fixture.git(&fixture.hub, &["push", "--quiet", "origin", "master"]);
+    let elsewhere = fixture.home.join("elsewhere");
+    fixture.git(
+        &fixture.home,
+        &[
+            "clone",
+            "--quiet",
+            &fixture.origin.to_string_lossy(),
+            &elsewhere.to_string_lossy(),
+        ],
+    );
+
+    commit_file(
+        &fixture,
+        &fixture.hub,
+        "shared.txt",
+        "one\ntwo-x\nthree\n",
+        "local x",
+    );
+    commit_file(&fixture, &fixture.hub, "tool.sh", "echo b\n", "local tool");
+    commit_file(&fixture, &fixture.hub, "local.txt", "local\n", "local only");
+    std::fs::write(fixture.hub.join("wip.txt"), "start\nwip\n").unwrap();
+
+    commit_file(
+        &fixture,
+        &elsewhere,
+        "shared.txt",
+        "one\ntwo-x\nthree\n",
+        "x on origin",
+    );
+    commit_file(
+        &fixture,
+        &elsewhere,
+        "shared.txt",
+        "one\ntwo-y\nthree\n",
+        "origin changed x since",
+    );
+    std::fs::write(elsewhere.join("tool.sh"), "echo b\n").unwrap();
+    set_executable(&elsewhere.join("tool.sh"), false);
+    fixture.git(&elsewhere, &["add", "tool.sh"]);
+    fixture.git(
+        &elsewhere,
+        &["commit", "--quiet", "-m", "tool on origin, mode lost"],
+    );
+    set_executable(&elsewhere.join("tool.sh"), true);
+    fixture.git(&elsewhere, &["add", "tool.sh"]);
+    fixture.git(
+        &elsewhere,
+        &["commit", "--quiet", "-m", "tool executable again"],
+    );
+    fixture.git(&elsewhere, &["push", "--quiet", "origin", "HEAD:master"]);
+
+    let output = fixture.cw(&fixture.hub, &["sync"]);
+    assert_success(&output);
+    assert!(stdout(&output).contains("local x"));
+    assert!(stdout(&output).contains("local tool"));
+    assert_eq!(
+        fixture.git(&fixture.hub, &["log", "--format=%s", "-2"]),
+        "local only\ntool executable again"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.hub.join("shared.txt")).unwrap(),
+        "one\ntwo-y\nthree\n"
+    );
+    assert_eq!(
+        fixture
+            .git(&fixture.hub, &["ls-tree", "HEAD", "tool.sh"])
+            .split_whitespace()
+            .next(),
+        Some("100755")
+    );
+    assert_eq!(
+        fixture.git(
+            &fixture.hub,
+            &["status", "--porcelain", "--untracked-files=no"]
+        ),
+        "M wip.txt"
+    );
+}
+
+#[test]
+fn sync_names_a_true_conflict_and_drops_it_once_a_workspace_lands_the_pick() {
+    let fixture = Fixture::new("");
+    std::fs::write(fixture.hub.join("wip.txt"), "start\n").unwrap();
+    fixture.git(&fixture.hub, &["add", "wip.txt"]);
+    fixture.git(&fixture.hub, &["commit", "--quiet", "-m", "add wip"]);
+    fixture.git(&fixture.hub, &["push", "--quiet", "origin", "master"]);
+    commit_file(
+        &fixture,
+        &fixture.hub,
+        "shared.txt",
+        "one\ntwo-local\nthree\n",
+        "local edit",
+    );
+    let local = fixture.git(&fixture.hub, &["rev-parse", "HEAD"]);
+    std::fs::write(fixture.hub.join("wip.txt"), "start\nwip\n").unwrap();
+    fixture.push_from_elsewhere("shared.txt", "one\ntwo-origin\nthree\n", "origin edit");
+
+    let refused = fixture.cw(&fixture.hub, &["sync"]);
+    assert_code(&refused, 1);
+    let advice = stdout(&refused);
+    assert!(advice.contains("local edit"), "{advice}");
+    assert!(advice.contains("shared.txt"), "{advice}");
+    assert!(
+        advice.contains(&format!("git cherry-pick -x {local}")),
+        "{advice}"
+    );
+    assert_eq!(fixture.git(&fixture.hub, &["rev-parse", "HEAD"]), local);
+
+    let workspace = fixture.new_workspace("replay local edit");
+    let mut pick = Command::new("git");
+    pick.args(["cherry-pick", "-x", &local])
+        .current_dir(&workspace);
+    fixture.env(&mut pick);
+    assert!(!pick.output().unwrap().status.success());
+    std::fs::write(workspace.join("shared.txt"), "one\ntwo-both\nthree\n").unwrap();
+    fixture.git(&workspace, &["add", "shared.txt"]);
+    fixture.git(
+        &workspace,
+        &["-c", "core.editor=true", "cherry-pick", "--continue"],
+    );
+    assert_success(&fixture.cw(&workspace, &["land"]));
+
+    let synced = fixture.cw(&fixture.hub, &["sync"]);
+    assert_success(&synced);
+    assert!(stdout(&synced).contains("already has every commit here"));
+    assert_eq!(
+        fixture.git(&fixture.hub, &["rev-parse", "HEAD"]),
+        fixture.git(&fixture.hub, &["rev-parse", "origin/master"])
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.hub.join("shared.txt")).unwrap(),
+        "one\ntwo-both\nthree\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.hub.join("wip.txt")).unwrap(),
+        "start\nwip\n"
+    );
+}
+
 #[test]
 fn status_outside_a_workspace_says_so() {
     let fixture = Fixture::new("");

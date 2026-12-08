@@ -70,7 +70,14 @@ succeeds.
 under uncommitted edits and refuses only when an incoming commit touches an
 edited file. With unpushed commits it replays them onto `origin/<base>` and
 moves the files the same way, so it also serves a shared main checkout that
-several sessions edit at once. It never stashes.
+several sessions edit at once. It never stashes. Like `git rebase`, it drops a
+commit origin already has: one whose change matches a commit there, one whose
+change origin's commits already make in full, and one that origin names as
+picked from it (`git cherry-pick -x`). When a commit truly conflicts, cw sync
+names it and the files it conflicts in, and moves nothing. A rebase needs a
+clean tree, which a shared checkout rarely has, so resolve it in a workspace:
+`git cherry-pick -x` the commit there, resolve it, and `cw land`; cw sync here
+then drops it.
 
 ## What a workspace is
 

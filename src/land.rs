@@ -5,10 +5,12 @@ use crate::git::{
 };
 use crate::workspace::{self, LandStep, Workspace};
 use anyhow::{Context, Result, bail};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 const ATTEMPTS: u32 = 5;
+const PICKED_PREFIX: &str = "(cherry picked from commit ";
 
 pub struct Commit {
     pub messages: Vec<String>,
@@ -61,32 +63,37 @@ fn replay_onto(repo: &Repo, upstream: &str) -> Result<Outcome> {
         .context("HEAD is detached, and cw sync needs a branch to move")?;
     let branch_ref = format!("refs/heads/{branch}");
     let old = repo.git(&["rev-parse", "HEAD"])?;
-    let replayed = command(&repo.top)
-        .args([
-            "replay",
-            "--ref-action=print",
-            "--onto",
-            upstream,
-            &format!("{upstream}..{branch_ref}"),
-        ])
-        .output()?;
-    if !replayed.status.success() {
-        println!(
-            "the commits here that aren't on {upstream} conflict with it; rebase them by hand:\n{}",
-            stderr_of(&replayed)
-        );
-        return Ok(Outcome::Failed);
-    }
-    let printed = String::from_utf8_lossy(&replayed.stdout);
-    let new = printed
-        .lines()
-        .find_map(
-            |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
-                ["update", name, new, _] if name == branch_ref => Some(new.to_string()),
-                _ => None,
+    let picked = picked_on(repo, upstream, &old)?;
+    let marked = repo.git(&[
+        "rev-list",
+        "--reverse",
+        "--cherry-mark",
+        "--right-only",
+        "--no-merges",
+        &format!("{upstream}...{old}"),
+    ])?;
+    let mut new = repo.git(&["rev-parse", upstream])?;
+    let mut replayed = 0;
+    let mut already_there = Vec::new();
+    for line in marked.lines() {
+        let (mark, commit) = line.split_at(1);
+        match mark {
+            "=" => already_there.push(commit),
+            "+" if picked.contains(commit) => already_there.push(commit),
+            "+" => match replay_commit(repo, &branch_ref, &new, commit)? {
+                Replay::Onto(next) if next == new => already_there.push(commit),
+                Replay::Onto(next) => {
+                    new = next;
+                    replayed += 1;
+                }
+                Replay::Conflict(files) => {
+                    report_conflict(repo, upstream, commit, &files)?;
+                    return Ok(Outcome::Failed);
+                }
             },
-        )
-        .with_context(|| format!("git replay printed no update for {branch_ref}: {printed}"))?;
+            _ => bail!("git rev-list --cherry-mark printed an unmarked line: {line}"),
+        }
+    }
     let check = command(&repo.top)
         .args(["read-tree", "-m", "-u", "-n", &old, &new])
         .output()?;
@@ -117,8 +124,101 @@ fn replay_onto(repo: &Repo, upstream: &str) -> Result<Outcome> {
         );
         return Ok(Outcome::Failed);
     }
-    println!("replayed this branch's unpushed commits onto {upstream}");
+    if already_there.is_empty() {
+        println!("replayed this branch's unpushed commits onto {upstream}");
+        return Ok(Outcome::Done);
+    }
+    let mut listing = vec!["log", "--no-walk", "--format=  %h %s"];
+    listing.extend(&already_there);
+    let dropped = repo.git(&listing)?;
+    if replayed == 0 {
+        println!(
+            "{upstream} already has every commit here, so this branch moved to it:\n{dropped}"
+        );
+    } else {
+        println!(
+            "replayed {replayed} commit(s) onto {upstream} and dropped these, which it already has:\n{dropped}"
+        );
+    }
     Ok(Outcome::Done)
+}
+
+enum Replay {
+    Onto(String),
+    Conflict(Vec<String>),
+}
+
+fn replay_commit(repo: &Repo, branch_ref: &str, onto: &str, commit: &str) -> Result<Replay> {
+    let replayed = command(&repo.top)
+        .args([
+            "replay",
+            "--ref-action=print",
+            &format!("--ref={branch_ref}"),
+            "--onto",
+            onto,
+            &format!("{commit}^!"),
+        ])
+        .output()?;
+    if !replayed.status.success() {
+        let merged = command(&repo.top)
+            .args([
+                "merge-tree",
+                "--write-tree",
+                "--name-only",
+                "--no-messages",
+                &format!("--merge-base={commit}^"),
+                onto,
+                commit,
+            ])
+            .output()?;
+        let files: Vec<String> = String::from_utf8_lossy(&merged.stdout)
+            .lines()
+            .skip(1)
+            .filter(|line| !line.is_empty())
+            .map(str::to_string)
+            .collect();
+        if files.is_empty() {
+            bail!("git replay of {commit} failed: {}", stderr_of(&replayed));
+        }
+        return Ok(Replay::Conflict(files));
+    }
+    let printed = String::from_utf8_lossy(&replayed.stdout);
+    printed
+        .lines()
+        .find_map(
+            |line| match line.split_whitespace().collect::<Vec<_>>()[..] {
+                ["update", name, new, _] if name == branch_ref => {
+                    Some(Replay::Onto(new.to_string()))
+                }
+                _ => None,
+            },
+        )
+        .with_context(|| format!("git replay printed no update for {branch_ref}: {printed}"))
+}
+
+fn picked_on(repo: &Repo, upstream: &str, old: &str) -> Result<HashSet<String>> {
+    let messages = repo.git(&[
+        "log",
+        "--format=%B",
+        "--fixed-strings",
+        &format!("--grep={PICKED_PREFIX}"),
+        &format!("{old}..{upstream}"),
+    ])?;
+    Ok(messages
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix(PICKED_PREFIX)?.strip_suffix(')'))
+        .map(str::to_string)
+        .collect())
+}
+
+fn report_conflict(repo: &Repo, upstream: &str, commit: &str, files: &[String]) -> Result<()> {
+    let named = repo.git(&["log", "--no-walk", "--format=%h %s", commit])?;
+    let short = repo.git(&["rev-parse", "--short", commit])?;
+    println!(
+        "{named}\nconflicts with {upstream} in {}. A rebase needs a clean tree, so resolve it in a workspace instead:\n  cd \"$(cw new 'replay {short}')\" && git cherry-pick -x {commit}\nresolve the conflict there, git add the files, git cherry-pick --continue, and cw land. Then cw sync here drops {short}, since {upstream} names it as picked.",
+        files.join(", ")
+    );
+    Ok(())
 }
 
 pub fn land(repo: &Repo, config: &Config, commit: &Commit) -> Result<Outcome> {
