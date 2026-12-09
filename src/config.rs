@@ -24,6 +24,7 @@ pub struct Config {
 pub struct WorkspaceConfig {
     pub base_branch: Option<String>,
     pub max_count: Option<u32>,
+    pub root: Option<PathBuf>,
 }
 
 #[derive(Debug, Default, Deserialize, Serialize)]
@@ -60,10 +61,15 @@ pub struct RemoveConfig {
 
 impl Config {
     pub fn load(repo: &Repo) -> Result<Self> {
-        let Some(path) = [repo.top.join(FILE), repo.hub.join(FILE)]
-            .into_iter()
-            .find(|path| path.is_file())
-        else {
+        Self::load_from([repo.top.join(FILE), repo.hub.join(FILE)])
+    }
+
+    pub fn load_hub(repo: &Repo) -> Result<Self> {
+        Self::load_from([repo.hub.join(FILE)])
+    }
+
+    fn load_from(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        let Some(path) = paths.into_iter().find(|path| path.is_file()) else {
             return Ok(Self::default());
         };
         let text = std::fs::read_to_string(&path)

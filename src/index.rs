@@ -70,8 +70,8 @@ pub fn all() -> Result<Index> {
     read(&state_dir()?)
 }
 
-pub fn owned_by(hub: &Path, session: &str) -> Result<Option<(PathBuf, Entry)>> {
+pub fn find(hub: &Path, matches: impl Fn(&Entry) -> bool) -> Result<Option<(PathBuf, Entry)>> {
     Ok(all()?
         .into_iter()
-        .find(|(_, entry)| entry.hub == hub && entry.session.as_deref() == Some(session)))
+        .find(|(_, entry)| entry.hub == hub && matches(entry)))
 }

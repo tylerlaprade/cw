@@ -904,6 +904,45 @@ fn new_again_finishes_a_workspace_that_was_cut_off() {
 }
 
 #[test]
+fn configured_root_moves_only_new_workspaces_and_cleanup_handles_both_paths() {
+    let fixture = Fixture::new("");
+    let old = new_for(&fixture, "Lobby", "session-a");
+    let old_path = PathBuf::from(old["path"].as_str().unwrap());
+    std::fs::write(
+        fixture.hub.join(".devcli.toml"),
+        "[workspace]\nroot = \"../.worktrees\"\n",
+    )
+    .unwrap();
+
+    let reused = new_for(&fixture, "Lobby", "session-a");
+    assert_eq!(reused["path"], old["path"]);
+    assert_eq!(reused["created"], false);
+    assert_success(&fixture.cw(&old_path, &["remove"]));
+
+    let new = new_for(&fixture, "Lobby", "session-b");
+    let new_path = fixture.hub.with_file_name(".worktrees").join("Hub/lobby-2");
+    assert_eq!(new["path"], new_path.to_string_lossy().as_ref());
+    assert_eq!(new["branch"], "cw/lobby-2");
+    assert_eq!(new_for(&fixture, "Lobby", "session-a")["path"], old["path"]);
+
+    std::fs::write(new_path.join("output.log"), "keep this\n").unwrap();
+    let leftover = new_path.with_file_name(".lobby-2.cw-removed-1");
+    let unrelated = new_path.with_file_name(".other.cw-removed-1");
+    std::fs::create_dir(&leftover).unwrap();
+    std::fs::create_dir(&unrelated).unwrap();
+    let cleaned = fixture.cw(&fixture.hub, &["cleanup"]);
+    assert_success(&cleaned);
+    assert!(!old_path.exists());
+    assert!(!new_path.exists());
+    assert!(wait_until_gone(&leftover));
+    assert!(unrelated.is_dir());
+    let archive = fixture.home.join("state/cw/archive/Hub-lobby-2");
+    assert!(std::fs::read_dir(archive).unwrap().flatten().any(|entry| {
+        std::fs::read_to_string(entry.path().join("output.log")).unwrap() == "keep this\n"
+    }));
+}
+
+#[test]
 fn list_all_covers_every_hub_cw_has_seen() {
     let fixture = Fixture::new("");
     let workspace = fixture.new_workspace("listed");

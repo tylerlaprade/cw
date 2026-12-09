@@ -1,7 +1,7 @@
 # cw
 
-cw gives each coding-agent session its own git worktree, beside the main
-checkout, with a warm build folder and its own port band. Every commit lands
+cw gives each coding-agent session its own git worktree with a warm build
+folder and its own port band. Every commit lands
 on the base branch at once: cw rebases it onto origin, runs the repository's
 quick gate, and pushes, so no session drifts and no session's unfinished edits
 reach another's build.
@@ -105,9 +105,10 @@ then drops it.
 
 ## What a workspace is
 
-- A worktree at `<main checkout>-<slug of the name>`, on branch `cw/<slug>`,
-  started from `origin/<base>`. It sits beside the main checkout, so tools that
-  find shared settings by relative path find them from either.
+- A worktree on branch `cw/<slug>`, started from `origin/<base>`. By default
+  the folder is `<main checkout>-<slug>`. With `[workspace] root` in the
+  main checkout, new worktrees go under `<root>/<main checkout name>/<slug>`.
+  Existing workspaces and resumed sessions keep their original paths.
 - `cw.json` in the worktree's own git folder holds its name, owning session,
   number, base and last land error. The worktree's `.git` file names that folder, so a hook can
   tell a workspace apart with shell builtins alone.
@@ -151,6 +152,7 @@ An optional `.devcli.toml` at the repository root:
 [workspace]
 base_branch = "master"        # default: origin's HEAD, else main, else master
 max_count = 99
+root = "../.worktrees"        # optional, relative to the main checkout or absolute
 
 [warm]
 clone = [".cargo-target", "web-client/node_modules"]

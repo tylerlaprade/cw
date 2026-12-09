@@ -107,7 +107,7 @@ pub fn run(cli: Cli) -> Result<Outcome> {
             json,
         } => {
             let repo = Repo::discover(&start)?;
-            let config = Config::load(&repo)?;
+            let config = Config::load_hub(&repo)?;
             let made = workspace::new(&repo, &config, &name, session.as_deref())?;
             print_made(&made, json)?;
             Ok(Outcome::Done)

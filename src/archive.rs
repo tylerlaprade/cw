@@ -1,7 +1,7 @@
 use crate::config::Config;
-use crate::git::run_in;
+use crate::git::{Repo, run_in};
 use crate::index;
-use crate::workspace::{Workspace, env_files};
+use crate::workspace::{Workspace, env_files, hub_name};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,11 +63,8 @@ fn copied_unchanged(path: &Path, hub: &Path, workspace: &Workspace, config: &Con
     copied && std::fs::read(hub.join(path)).ok() == std::fs::read(workspace.folder.join(path)).ok()
 }
 
-pub fn store(workspace: &Workspace, paths: &[String]) -> Result<PathBuf> {
-    let folder_name = workspace
-        .folder
-        .file_name()
-        .context("the workspace has no folder name")?;
+pub fn store(repo: &Repo, workspace: &Workspace, paths: &[String]) -> Result<PathBuf> {
+    let folder_name = format!("{}-{}", hub_name(repo)?, workspace.meta.slug);
     let dir = index::state_dir()?
         .join("archive")
         .join(folder_name)

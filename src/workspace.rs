@@ -6,7 +6,7 @@ use crate::slug::slugify;
 use crate::{archive, index, warm};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -245,17 +245,45 @@ pub fn targets(repo: &Repo, names: &[String]) -> Result<Vec<Workspace>> {
     Ok(chosen)
 }
 
-pub fn folder_for(repo: &Repo, slug: &str) -> Result<PathBuf> {
-    let parent = repo
-        .hub
-        .parent()
-        .context("the main checkout has no parent folder")?;
-    let stem = repo
+pub fn hub_name(repo: &Repo) -> Result<String> {
+    Ok(repo
         .hub
         .file_name()
         .context("the main checkout has no folder name")?
-        .to_string_lossy();
-    Ok(parent.join(format!("{stem}-{slug}")))
+        .to_string_lossy()
+        .into_owned())
+}
+
+struct Layout {
+    parent: PathBuf,
+    prefix: String,
+}
+
+impl Layout {
+    fn new(repo: &Repo, config: &Config) -> Result<Self> {
+        let name = hub_name(repo)?;
+        if let Some(root) = &config.workspace.root {
+            let directory = repo.hub.join(root).join(name);
+            std::fs::create_dir_all(&directory)
+                .with_context(|| format!("creating {}", directory.display()))?;
+            return Ok(Self {
+                parent: directory.canonicalize()?,
+                prefix: String::new(),
+            });
+        }
+        let parent = repo
+            .hub
+            .parent()
+            .context("the main checkout has no parent folder")?;
+        Ok(Self {
+            parent: parent.to_path_buf(),
+            prefix: format!("{name}-"),
+        })
+    }
+
+    fn folder(&self, slug: &str) -> PathBuf {
+        self.parent.join(format!("{}{slug}", self.prefix))
+    }
 }
 
 struct Identity {
@@ -274,18 +302,17 @@ pub fn new(repo: &Repo, config: &Config, name: &str, session: Option<&str>) -> R
     let lock = File::create(repo.common_dir.join("cw.lock"))?;
     lock.lock().context("locking the repository for cw new")?;
     let mut live = all(repo)?;
-    let named_folder = folder_for(repo, &slug)?;
     let owned = live.iter().position(|workspace| match session {
         Some(id) => workspace.meta.session.as_deref() == Some(id),
-        None => workspace.folder == named_folder,
+        None => workspace.meta.slug == slug,
     });
-    let removed_but_owned = match session {
-        Some(id) => index::owned_by(&repo.hub, id)?,
-        None => None,
-    };
+    let recorded = index::find(&repo.hub, |entry| match session {
+        Some(id) => entry.session.as_deref() == Some(id),
+        None => entry.slug() == slug,
+    })?;
     let (workspace, created) = if let Some(position) = owned {
         (live.swap_remove(position), false)
-    } else if let Some((folder, entry)) = removed_but_owned {
+    } else if let Some((folder, entry)) = recorded {
         let identity = Identity {
             slug: entry.slug(),
             name: entry.name,
@@ -293,10 +320,11 @@ pub fn new(repo: &Repo, config: &Config, name: &str, session: Option<&str>) -> R
         };
         (make(repo, config, &folder, identity)?, true)
     } else {
+        let layout = Layout::new(repo, config)?;
         let (folder, identity) = match session {
-            Some(id) => free_identity(repo, name, &slug, id)?,
+            Some(id) => free_identity(repo, &layout, name, &slug, id)?,
             None => (
-                named_folder,
+                layout.folder(&slug),
                 Identity {
                     name: name.to_string(),
                     slug,
@@ -337,20 +365,27 @@ pub fn restore(folder: &Path) -> Result<Made> {
 
 fn free_identity(
     repo: &Repo,
+    layout: &Layout,
     name: &str,
     slug: &str,
     session: &str,
 ) -> Result<(PathBuf, Identity)> {
     let recorded = index::all()?;
+    let reserved: BTreeSet<String> = recorded
+        .values()
+        .filter(|entry| entry.hub == repo.hub)
+        .map(index::Entry::slug)
+        .collect();
     for suffix in 1..=MAX_SUFFIX {
         let (name, slug) = if suffix == 1 {
             (name.to_string(), slug.to_string())
         } else {
             (format!("{name} {suffix}"), format!("{slug}-{suffix}"))
         };
-        let folder = folder_for(repo, &slug)?;
+        let folder = layout.folder(&slug);
         let taken = folder.exists()
             || recorded.contains_key(&folder)
+            || reserved.contains(&slug)
             || has_commit(&repo.hub, &format!("refs/heads/{BRANCH_PREFIX}{slug}"))?;
         if !taken {
             let identity = Identity {
@@ -652,7 +687,7 @@ pub fn remove(
             continue;
         }
         if !keep.is_empty() {
-            let archived = archive::store(workspace, &keep)?;
+            let archived = archive::store(repo, workspace, &keep)?;
             println!("archived {} into {}", keep.join(", "), archived.display());
         }
         remove_worktree(repo, workspace)?;
@@ -701,16 +736,38 @@ pub fn sweep_removed(repo: &Repo) -> Result<()> {
         .hub
         .parent()
         .context("the main checkout has no parent folder")?;
-    let prefix = format!(
-        ".{}-",
-        repo.hub
-            .file_name()
-            .context("the main checkout has no folder name")?
-            .to_string_lossy()
-    );
-    for entry in std::fs::read_dir(parent)?.flatten() {
+    let prefix = format!("{}-", hub_name(repo)?);
+    sweep_directory(parent, |folder| folder.starts_with(&prefix))?;
+
+    let mut names_by_parent = BTreeMap::<_, BTreeSet<_>>::new();
+    for (folder, record) in index::all()? {
+        if record.hub == repo.hub
+            && let (Some(directory), Some(name)) = (folder.parent(), folder.file_name())
+            && directory != parent
+        {
+            names_by_parent
+                .entry(directory.to_path_buf())
+                .or_default()
+                .insert(name.to_string_lossy().into_owned());
+        }
+    }
+    for (directory, names) in names_by_parent {
+        if directory.is_dir() {
+            sweep_directory(&directory, |folder| names.contains(folder))?;
+        }
+    }
+    Ok(())
+}
+
+fn sweep_directory(directory: &Path, belongs_to_repo: impl Fn(&str) -> bool) -> Result<()> {
+    for entry in std::fs::read_dir(directory)?.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with(&prefix) && name.contains(REMOVED_MARK) {
+        if let Some((folder, pid)) = name
+            .strip_prefix('.')
+            .and_then(|name| name.rsplit_once(REMOVED_MARK))
+            && pid.parse::<u32>().is_ok()
+            && belongs_to_repo(folder)
+        {
             delete_in_background(&entry.path())?;
         }
     }
