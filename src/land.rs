@@ -25,6 +25,9 @@ fn stderr_of(output: &Output) -> String {
 
 pub fn sync(repo: &Repo, config: &Config) -> Result<Outcome> {
     let mut workspace = workspace::current(repo)?;
+    if workspace.is_none() {
+        crate::sync_rebase::reconcile_root(repo)?;
+    }
     let base = match &workspace {
         Some(workspace) => workspace.meta.base.clone(),
         None => config.base_branch(repo)?,
@@ -80,6 +83,12 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
         &format!("{upstream}...{old}"),
     ])?;
     let mut new = repo.git(&["rev-parse", upstream])?;
+    let picks: Vec<String> = marked
+        .lines()
+        .filter_map(|line| line.strip_prefix('+'))
+        .filter(|commit| !picked.contains(*commit))
+        .map(ToOwned::to_owned)
+        .collect();
     let mut replayed = std::collections::HashMap::new();
     let mut already_there = Vec::new();
     for line in marked.lines() {
@@ -94,6 +103,9 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
                     replayed.insert(commit, new.clone());
                 }
                 Replay::Conflict(files) => {
+                    if changes(&repo.top)?.all().next().is_none() {
+                        return crate::sync_rebase::start(repo, upstream, picks, workspace);
+                    }
                     report_conflict(repo, upstream, commit, &files)?;
                     return Ok(Outcome::Failed);
                 }
@@ -226,9 +238,8 @@ fn picked_on(repo: &Repo, upstream: &str, old: &str) -> Result<HashSet<String>> 
 
 fn report_conflict(repo: &Repo, upstream: &str, commit: &str, files: &[String]) -> Result<()> {
     let named = repo.git(&["log", "--no-walk", "--format=%h %s", commit])?;
-    let short = repo.git(&["rev-parse", "--short", commit])?;
     println!(
-        "{named}\nconflicts with {upstream} in {}. A rebase needs a clean tree, so resolve it in a workspace instead:\n  cd \"$(cw new 'replay {short}')\" && git cherry-pick -x {commit}\nresolve the conflict there, git add the files, git cherry-pick --continue, and cw land. Then cw sync here drops {short}, since {upstream} names it as picked.",
+        "{named}\nconflicts with {upstream} in {}. The uncommitted edits and this whole commit series are unchanged. Commit the edits here, then run cw sync again; its rebase will stop here for conflict resolution.",
         files.join(", ")
     );
     Ok(())
@@ -244,6 +255,7 @@ pub fn land(repo: &Repo, config: &Config, commit: &Commit) -> Result<Outcome> {
             if !continue_rebase(&folder)? {
                 return Ok(Outcome::Failed);
             }
+            crate::sync_rebase::reconcile(&mut workspace)?;
         }
         Some(operation) => bail!("a {operation} is in progress here; finish it before cw land"),
         None => {}

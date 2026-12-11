@@ -97,11 +97,13 @@ moves the files the same way, so it also serves a shared main checkout that
 several sessions edit at once. It never stashes. Like `git rebase`, it drops a
 commit origin already has: one whose change matches a commit there, one whose
 change origin's commits already make in full, and one that origin names as
-picked from it (`git cherry-pick -x`). When a commit truly conflicts, cw sync
-names it and the files it conflicts in, and moves nothing. A rebase needs a
-clean tree, which a shared checkout rarely has, so resolve it in a workspace:
-`git cherry-pick -x` the commit there, resolve it, and `cw land`; cw sync here
-then drops it.
+picked from it (`git cherry-pick -x`). When a commit conflicts in a clean tree,
+`cw sync` stops a rebase in the current folder with the whole unpushed series.
+Resolve the files, `git add` them, and run `git rebase --continue`;
+`git rebase --abort` restores the original branch. The workspace's hold follows
+the exact rewritten commits even when Git continues directly. With uncommitted
+edits, `cw sync` names the conflict and leaves the tree and branch unchanged.
+Finish those edits, then run `cw sync` here again.
 
 ## What a workspace is
 

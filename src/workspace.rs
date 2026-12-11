@@ -28,7 +28,7 @@ pub struct Meta {
     pub land_hold: Option<LandHold>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct LandHold {
     pub commits: Vec<String>,
     pub reason: String,
@@ -116,12 +116,18 @@ impl Workspace {
         &mut self,
         replayed: &std::collections::HashMap<&str, String>,
     ) -> Result<()> {
+        let expected = self.meta.land_hold.clone();
         self.update_meta(|meta| {
+            if meta.land_hold != expected {
+                return;
+            }
             if let Some(hold) = &mut meta.land_hold {
                 hold.commits = hold
                     .commits
                     .iter()
                     .filter_map(|commit| replayed.get(commit.as_str()).cloned())
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
                     .collect();
                 if hold.commits.is_empty() {
                     meta.land_hold = None;
@@ -191,11 +197,16 @@ fn write_meta(git_dir: &Path, meta: &Meta) -> Result<()> {
 }
 
 pub fn current(repo: &Repo) -> Result<Option<Workspace>> {
-    Ok(read_meta(&repo.git_dir)?.map(|meta| Workspace {
+    let Some(meta) = read_meta(&repo.git_dir)? else {
+        return Ok(None);
+    };
+    let mut workspace = Workspace {
         folder: repo.top.clone(),
         git_dir: repo.git_dir.clone(),
         meta,
-    }))
+    };
+    crate::sync_rebase::reconcile(&mut workspace)?;
+    Ok(Some(workspace))
 }
 
 pub fn all(repo: &Repo) -> Result<Vec<Workspace>> {
@@ -215,11 +226,13 @@ pub fn all(repo: &Repo) -> Result<Vec<Workspace>> {
             continue;
         };
         if folder.is_dir() {
-            found.push(Workspace {
+            let mut workspace = Workspace {
                 folder: folder.to_path_buf(),
                 git_dir,
                 meta,
-            });
+            };
+            crate::sync_rebase::reconcile(&mut workspace)?;
+            found.push(workspace);
         }
     }
     found.sort_by_key(|workspace| workspace.meta.number);

@@ -7,6 +7,7 @@ mod land;
 mod procs;
 mod slug;
 mod status;
+mod sync_rebase;
 mod warm;
 mod workspace;
 

@@ -639,9 +639,11 @@ fn sync_names_a_true_conflict_and_drops_it_once_a_workspace_lands_the_pick() {
     assert!(advice.contains("local edit"), "{advice}");
     assert!(advice.contains("shared.txt"), "{advice}");
     assert!(
-        advice.contains(&format!("git cherry-pick -x {local}")),
+        advice.contains("whole commit series are unchanged"),
         "{advice}"
     );
+    assert!(!advice.contains("git cherry-pick -x"), "{advice}");
+    assert!(!advice.contains("cw new"), "{advice}");
     assert_eq!(fixture.git(&fixture.hub, &["rev-parse", "HEAD"]), local);
 
     let workspace = fixture.new_workspace("replay local edit");
@@ -672,6 +674,320 @@ fn sync_names_a_true_conflict_and_drops_it_once_a_workspace_lands_the_pick() {
     assert_eq!(
         std::fs::read_to_string(fixture.hub.join("wip.txt")).unwrap(),
         "start\nwip\n"
+    );
+}
+
+fn conflicted_held_series(fixture: &Fixture) -> (PathBuf, String) {
+    let workspace = fixture.new_workspace("dependent series");
+    commit_file(
+        fixture,
+        &workspace,
+        "first.txt",
+        "first prerequisite\n",
+        "first prerequisite",
+    );
+    commit_file(
+        fixture,
+        &workspace,
+        "second.txt",
+        "second prerequisite\n",
+        "second prerequisite",
+    );
+    commit_file(
+        fixture,
+        &workspace,
+        "shared.txt",
+        "local rule\n",
+        "dependent check",
+    );
+    let original = fixture.git(&workspace, &["rev-parse", "HEAD"]);
+    assert_success(&fixture.cw(&workspace, &["hold", "wait for the demo"]));
+    fixture.push_from_elsewhere("shared.txt", "upstream rule\n", "upstream change");
+    let stopped = fixture.cw(&workspace, &["sync"]);
+    assert_code(&stopped, 1);
+    assert!(
+        stdout(&stopped).contains("rebase stopped here"),
+        "{}",
+        stdout(&stopped)
+    );
+    (workspace, original)
+}
+
+fn finish_series_rebase(fixture: &Fixture, workspace: &Path) {
+    std::fs::write(workspace.join("shared.txt"), "resolved rule\n").unwrap();
+    fixture.git(workspace, &["add", "shared.txt"]);
+    fixture.git(
+        workspace,
+        &["-c", "core.editor=true", "rebase", "--continue"],
+    );
+}
+
+#[test]
+fn clean_sync_conflict_keeps_the_workspace_whole_series_and_hold_after_plain_continue() {
+    let fixture = Fixture::new("");
+    let (workspace, original) = conflicted_held_series(&fixture);
+    let report = fixture.status(&workspace);
+    assert_eq!(report["land_hold"], "wait for the demo");
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("first.txt")).unwrap(),
+        "first prerequisite\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("second.txt")).unwrap(),
+        "second prerequisite\n"
+    );
+    finish_series_rebase(&fixture, &workspace);
+    let report = fixture.status(&workspace);
+    assert_eq!(report["land_hold"], "wait for the demo");
+    assert_eq!(report["unlanded"].as_array().unwrap().len(), 3);
+    assert_ne!(fixture.git(&workspace, &["rev-parse", "HEAD"]), original);
+    assert_eq!(
+        fixture.git(&workspace, &["symbolic-ref", "--short", "HEAD"]),
+        "cw/dependent-series"
+    );
+    assert_eq!(fixture.git(&workspace, &["status", "--porcelain"]), "");
+    let git_dir = PathBuf::from(fixture.git(&workspace, &["rev-parse", "--absolute-git-dir"]));
+    assert!(!git_dir.join("cw-sync-rebase/job.json").exists());
+    fixture.git(
+        &workspace,
+        &["commit", "--allow-empty", "-m", "new unheld work"],
+    );
+    assert!(fixture.status(&workspace)["land_hold"].is_null());
+}
+
+#[test]
+fn aborting_sync_rebase_preserves_the_original_commits_and_hold() {
+    let fixture = Fixture::new("");
+    let (workspace, original) = conflicted_held_series(&fixture);
+    fixture.git(&workspace, &["rebase", "--abort"]);
+    assert_eq!(fixture.git(&workspace, &["rev-parse", "HEAD"]), original);
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait for the demo");
+    let git_dir = PathBuf::from(fixture.git(&workspace, &["rev-parse", "--absolute-git-dir"]));
+    assert!(!git_dir.join("cw-sync-rebase/job.json").exists());
+}
+
+#[test]
+fn a_user_cleared_hold_is_not_reinstated_by_sync_rebase_completion() {
+    let fixture = Fixture::new("");
+    let (workspace, _) = conflicted_held_series(&fixture);
+    assert_success(&fixture.cw(&workspace, &["unhold"]));
+    finish_series_rebase(&fixture, &workspace);
+    assert!(fixture.status(&workspace)["land_hold"].is_null());
+}
+
+#[test]
+fn an_unrelated_native_checkpoint_cannot_rewrite_a_retained_hold() {
+    let fixture = Fixture::new("");
+    let (workspace, _) = conflicted_held_series(&fixture);
+    finish_series_rebase(&fixture, &workspace);
+    let git_dir = PathBuf::from(fixture.git(&workspace, &["rev-parse", "--absolute-git-dir"]));
+    let metadata = std::fs::read(git_dir.join("cw.json")).unwrap();
+    let tree = fixture.git(&workspace, &["rev-parse", "HEAD^{tree}"]);
+    let unrelated = fixture.git(
+        &workspace,
+        &["commit-tree", &tree, "-m", "unrelated checkpoint"],
+    );
+    std::fs::write(
+        git_dir.join("cw-sync-rebase/rewritten"),
+        format!("{unrelated}\n"),
+    )
+    .unwrap();
+    let refused = fixture.cw(&workspace, &["status", "--json"]);
+    assert_code(&refused, 2);
+    assert_eq!(std::fs::read(git_dir.join("cw.json")).unwrap(), metadata);
+    assert!(git_dir.join("cw-sync-rebase/job.json").exists());
+}
+
+#[test]
+fn skipping_a_conflicted_commit_keeps_the_other_held_prerequisites() {
+    let fixture = Fixture::new("");
+    let (workspace, _) = conflicted_held_series(&fixture);
+    fixture.git(&workspace, &["rebase", "--skip"]);
+    let report = fixture.status(&workspace);
+    assert_eq!(report["land_hold"], "wait for the demo");
+    assert_eq!(report["unlanded"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("first.txt")).unwrap(),
+        "first prerequisite\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(workspace.join("second.txt")).unwrap(),
+        "second prerequisite\n"
+    );
+}
+
+#[test]
+fn status_cannot_remove_a_sync_operation_that_is_still_preparing() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("preparing");
+    fixture.git(&workspace, &["commit", "--allow-empty", "-m", "held work"]);
+    assert_success(&fixture.cw(&workspace, &["hold", "wait"]));
+    let git_dir = PathBuf::from(fixture.git(&workspace, &["rev-parse", "--absolute-git-dir"]));
+    let metadata = std::fs::read(git_dir.join("cw.json")).unwrap();
+    let area = git_dir.join("cw-sync-rebase");
+    std::fs::create_dir(&area).unwrap();
+    let file = std::fs::File::create(area.join("job.json")).unwrap();
+    file.lock().unwrap();
+    let refused = fixture.cw(&workspace, &["status", "--json"]);
+    assert_code(&refused, 2);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("still running"));
+    assert_eq!(std::fs::read(git_dir.join("cw.json")).unwrap(), metadata);
+    assert!(area.join("job.json").exists());
+    file.unlock().unwrap();
+}
+
+#[test]
+fn an_existing_sync_state_directory_is_not_overwritten_or_removed() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("collision");
+    commit_file(
+        &fixture,
+        &workspace,
+        "shared.txt",
+        "local\n",
+        "local change",
+    );
+    fixture.push_from_elsewhere("shared.txt", "upstream\n", "upstream change");
+    let original = fixture.git(&workspace, &["rev-parse", "HEAD"]);
+    let git_dir = PathBuf::from(fixture.git(&workspace, &["rev-parse", "--absolute-git-dir"]));
+    let area = git_dir.join("cw-sync-rebase");
+    std::fs::create_dir(&area).unwrap();
+    std::fs::write(area.join("retained"), "existing data\n").unwrap();
+    assert_code(&fixture.cw(&workspace, &["sync"]), 2);
+    assert_eq!(
+        std::fs::read_to_string(area.join("retained")).unwrap(),
+        "existing data\n"
+    );
+    assert_eq!(fixture.git(&workspace, &["rev-parse", "HEAD"]), original);
+    assert_eq!(fixture.git(&workspace, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn unheld_work_added_after_plain_continue_is_not_absorbed_into_the_old_hold() {
+    let fixture = Fixture::new("");
+    let (workspace, _) = conflicted_held_series(&fixture);
+    finish_series_rebase(&fixture, &workspace);
+    fixture.git(
+        &workspace,
+        &["commit", "--allow-empty", "-m", "new unheld work"],
+    );
+    assert!(fixture.status(&workspace)["land_hold"].is_null());
+}
+
+#[test]
+fn linked_sync_state_is_not_followed_or_cleaned_up() {
+    let fixture = Fixture::new("");
+    let (workspace, _) = conflicted_held_series(&fixture);
+    finish_series_rebase(&fixture, &workspace);
+    let git_dir = PathBuf::from(fixture.git(&workspace, &["rev-parse", "--absolute-git-dir"]));
+    let metadata = std::fs::read(git_dir.join("cw.json")).unwrap();
+    let area = git_dir.join("cw-sync-rebase");
+    let retained = fixture.home.join("retained-sync-state");
+    std::fs::rename(&area, &retained).unwrap();
+    std::os::unix::fs::symlink(&retained, &area).unwrap();
+    let job = std::fs::read(retained.join("job.json")).unwrap();
+    let checkpoint = std::fs::read(retained.join("rewritten")).unwrap();
+    assert_code(&fixture.cw(&workspace, &["status", "--json"]), 2);
+    assert_eq!(std::fs::read(git_dir.join("cw.json")).unwrap(), metadata);
+    assert_eq!(std::fs::read(retained.join("job.json")).unwrap(), job);
+    assert_eq!(
+        std::fs::read(retained.join("rewritten")).unwrap(),
+        checkpoint
+    );
+}
+
+#[test]
+fn aborting_a_first_commit_conflict_keeps_the_original_hold() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("first conflict");
+    commit_file(&fixture, &workspace, "shared.txt", "local\n", "held change");
+    assert_success(&fixture.cw(&workspace, &["hold", "wait"]));
+    let original = fixture.git(&workspace, &["rev-parse", "HEAD"]);
+    fixture.push_from_elsewhere("shared.txt", "upstream\n", "upstream change");
+    assert_code(&fixture.cw(&workspace, &["sync"]), 1);
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait");
+    fixture.git(&workspace, &["rebase", "--abort"]);
+    assert_eq!(fixture.git(&workspace, &["rev-parse", "HEAD"]), original);
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait");
+}
+
+#[test]
+fn an_unconfirmed_sync_preparation_is_retained_without_guessing_an_abort() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("unconfirmed");
+    fixture.git(&workspace, &["commit", "--allow-empty", "-m", "held work"]);
+    assert_success(&fixture.cw(&workspace, &["hold", "wait"]));
+    let git_dir = PathBuf::from(fixture.git(&workspace, &["rev-parse", "--absolute-git-dir"]));
+    let metadata = std::fs::read(git_dir.join("cw.json")).unwrap();
+    let value: Value = serde_json::from_slice(&metadata).unwrap();
+    let head = fixture.git(&workspace, &["rev-parse", "HEAD"]);
+    let job = serde_json::json!({
+        "version":1,"branch":fixture.git(&workspace, &["symbolic-ref", "HEAD"]),
+        "original_head":head,"upstream":fixture.git(&workspace, &["rev-parse", "origin/master"]),
+        "picks":[head],"hold":value["land_hold"]
+    });
+    let area = git_dir.join("cw-sync-rebase");
+    std::fs::create_dir(&area).unwrap();
+    let raw = serde_json::to_vec(&job).unwrap();
+    std::fs::write(area.join("job.json"), &raw).unwrap();
+    assert_code(&fixture.cw(&workspace, &["status", "--json"]), 2);
+    assert_eq!(std::fs::read(git_dir.join("cw.json")).unwrap(), metadata);
+    assert_eq!(std::fs::read(area.join("job.json")).unwrap(), raw);
+}
+
+#[test]
+fn clean_main_checkout_conflict_resolves_in_place_without_another_workspace() {
+    let fixture = Fixture::new("");
+    commit_file(
+        &fixture,
+        &fixture.hub,
+        "first.txt",
+        "first\n",
+        "first prerequisite",
+    );
+    commit_file(
+        &fixture,
+        &fixture.hub,
+        "second.txt",
+        "second\n",
+        "second prerequisite",
+    );
+    commit_file(
+        &fixture,
+        &fixture.hub,
+        "shared.txt",
+        "local\n",
+        "dependent change",
+    );
+    fixture.push_from_elsewhere("shared.txt", "upstream\n", "upstream change");
+    assert_code(&fixture.cw(&fixture.hub, &["sync"]), 1);
+    finish_series_rebase(&fixture, &fixture.hub);
+    assert_success(&fixture.cw(&fixture.hub, &["sync"]));
+    assert_eq!(
+        fixture.git(&fixture.hub, &["symbolic-ref", "--short", "HEAD"]),
+        "master"
+    );
+    assert_eq!(
+        fixture.git(
+            &fixture.hub,
+            &["rev-list", "--count", "origin/master..HEAD"]
+        ),
+        "3"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.hub.join("first.txt")).unwrap(),
+        "first\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.hub.join("second.txt")).unwrap(),
+        "second\n"
+    );
+    assert!(!fixture.hub.join(".git/cw-sync-rebase").exists());
+    let workspaces = fixture.cw(&fixture.hub, &["list", "--json"]);
+    assert_success(&workspaces);
+    assert_eq!(
+        serde_json::from_str::<Value>(&stdout(&workspaces)).unwrap(),
+        serde_json::json!([])
     );
 }
 
