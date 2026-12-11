@@ -60,7 +60,16 @@ fn copied_unchanged(path: &Path, hub: &Path, workspace: &Workspace, config: &Con
     let copied = env_files(hub, config)
         .iter()
         .any(|file| Path::new(file) == path);
-    copied && std::fs::read(hub.join(path)).ok() == std::fs::read(workspace.folder.join(path)).ok()
+    if !copied {
+        return false;
+    }
+    let (Ok(original), Ok(copy)) = (
+        std::fs::read(hub.join(path)),
+        std::fs::read(workspace.folder.join(path)),
+    ) else {
+        return false;
+    };
+    original == copy
 }
 
 pub fn store(repo: &Repo, workspace: &Workspace, paths: &[String]) -> Result<PathBuf> {

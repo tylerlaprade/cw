@@ -820,6 +820,57 @@ fn removal_archives_ignored_files_except_rebuildable_ones() {
 }
 
 #[test]
+fn removal_archives_ignored_paths_when_neither_copy_can_be_read() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("failed copy reads");
+    let local = workspace.join(".env.local");
+    std::fs::create_dir(&local).unwrap();
+    std::fs::write(local.join("retained.txt"), "local data\n").unwrap();
+    assert!(std::fs::read(&local).is_err());
+    assert!(std::fs::read(fixture.hub.join(".env.local")).is_err());
+    let removed = fixture.cw(&workspace, &["remove"]);
+    assert_success(&removed);
+    let archive = fixture.home.join("state/cw/archive/Hub-failed-copy-reads");
+    let stamp = std::fs::read_dir(archive)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(
+        std::fs::read_to_string(stamp.join(".env.local/retained.txt")).unwrap(),
+        "local data\n"
+    );
+}
+
+#[test]
+fn removal_archives_permission_restricted_env_without_a_hub_copy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("restricted env");
+    let local = workspace.join(".env.local");
+    std::fs::write(&local, "retained setting\n").unwrap();
+    std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert!(unsafe { libc::geteuid() } == 0 || std::fs::read(&local).is_err());
+    let removed = fixture.cw(&workspace, &["remove"]);
+    assert_success(&removed);
+    let archive = fixture.home.join("state/cw/archive/Hub-restricted-env");
+    let stamp = std::fs::read_dir(archive)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let saved = stamp.join(".env.local");
+    std::fs::set_permissions(&saved, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(saved).unwrap(),
+        "retained setting\n"
+    );
+}
+
+#[test]
 fn files_cw_writes_never_count_as_edits() {
     let fixture = Fixture::new("[[env.inject]]\nfile = \"ports.env\"\nline = \"OFFSET={n}\"\n");
     let workspace = fixture.new_workspace("ported");
