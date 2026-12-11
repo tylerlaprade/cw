@@ -6,6 +6,7 @@ use crate::git::{
 use crate::workspace::{self, LandStep, Workspace};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -82,7 +83,8 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
         "--no-merges",
         &format!("{upstream}...{old}"),
     ])?;
-    let mut new = repo.git(&["rev-parse", upstream])?;
+    let onto = repo.git(&["rev-parse", upstream])?;
+    let mut new = onto.clone();
     let picks: Vec<String> = marked
         .lines()
         .filter_map(|line| line.strip_prefix('+'))
@@ -90,6 +92,7 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
         .map(ToOwned::to_owned)
         .collect();
     let mut replayed = std::collections::HashMap::new();
+    let mut rewritten = String::new();
     let mut already_there = Vec::new();
     for line in marked.lines() {
         let (mark, commit) = line.split_at(1);
@@ -100,6 +103,7 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
                 Replay::Onto(next) if next == new => already_there.push(commit),
                 Replay::Onto(next) => {
                     new = next;
+                    let _ = writeln!(rewritten, "{commit} {new}");
                     replayed.insert(commit, new.clone());
                 }
                 Replay::Conflict(files) => {
@@ -143,6 +147,7 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
         );
         return Ok(Outcome::Failed);
     }
+    run_rebase_hooks(repo, &old, &onto, &rewritten)?;
     if let Some(workspace) = workspace
         && workspace.meta.land_hold.is_some()
     {
@@ -166,6 +171,38 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
         );
     }
     Ok(Outcome::Done)
+}
+
+fn run_rebase_hooks(repo: &Repo, old: &str, onto: &str, rewritten: &str) -> Result<()> {
+    run_hook(repo, &["post-checkout", "--", old, onto, "1"])?;
+    if rewritten.is_empty() {
+        return Ok(());
+    }
+    let list = repo
+        .git_dir
+        .join(format!("cw-rewritten-list-{}", std::process::id()));
+    std::fs::write(&list, rewritten).with_context(|| format!("writing {}", list.display()))?;
+    let ran = run_hook(
+        repo,
+        &[
+            &format!("--to-stdin={}", list.display()),
+            "post-rewrite",
+            "--",
+            "rebase",
+        ],
+    );
+    std::fs::remove_file(&list).with_context(|| format!("removing {}", list.display()))?;
+    ran
+}
+
+fn run_hook(repo: &Repo, hook: &[&str]) -> Result<()> {
+    // Git ignores the exit status of post-checkout and post-rewrite, so a failing hook doesn't fail the sync.
+    command(&repo.top)
+        .args(["hook", "run", "--ignore-missing"])
+        .args(hook)
+        .status()
+        .context("starting git hook run")?;
+    Ok(())
 }
 
 enum Replay {

@@ -94,7 +94,10 @@ them, and run `cw land` again. A failed land is recorded, and
 under uncommitted edits and refuses only when an incoming commit touches an
 edited file. With unpushed commits it replays them onto `origin/<base>` and
 moves the files the same way, so it also serves a shared main checkout that
-several sessions edit at once. It never stashes. Like `git rebase`, it drops a
+several sessions edit at once. It never stashes. It runs the hooks a rebase
+would: `post-checkout` from the old commit to `origin/<base>`, then
+`post-rewrite` with each replayed commit, so a hook that follows the branch
+sees the move. Like `git rebase`, it drops a
 commit origin already has: one whose change matches a commit there, one whose
 change origin's commits already make in full, and one that origin names as
 picked from it (`git cherry-pick -x`). When a commit conflicts in a clean tree,
