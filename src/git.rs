@@ -9,6 +9,15 @@ pub struct Repo {
     pub git_dir: PathBuf,
 }
 
+#[derive(Debug)]
+pub struct NotAGitCheckout(PathBuf);
+
+impl std::fmt::Display for NotAGitCheckout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} is not inside a git checkout", self.0.display())
+    }
+}
+
 impl Repo {
     pub fn discover(start: &Path) -> Result<Self> {
         let out = run_in(
@@ -21,7 +30,7 @@ impl Repo {
                 "--git-common-dir",
             ],
         )
-        .with_context(|| format!("{} is not inside a git checkout", start.display()))?;
+        .context(NotAGitCheckout(start.to_path_buf()))?;
         let mut lines = out.lines();
         let (Some(top), Some(git_dir), Some(common_dir)) =
             (lines.next(), lines.next(), lines.next())

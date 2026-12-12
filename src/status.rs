@@ -1,4 +1,4 @@
-use crate::git::{Repo, changes, run_in};
+use crate::git::{NotAGitCheckout, Repo, changes, run_in};
 use crate::index;
 use crate::workspace::{self, LandError, Workspace};
 use anyhow::Result;
@@ -169,7 +169,11 @@ pub fn every_indexed() -> Result<Vec<Report>> {
     let hubs: BTreeSet<PathBuf> = index::all()?.into_values().map(|entry| entry.hub).collect();
     let mut reports = Vec::new();
     for hub in hubs.iter().filter(|hub| hub.is_dir()) {
-        reports.extend(of_repo(&Repo::discover(hub)?)?);
+        match Repo::discover(hub) {
+            Ok(repo) => reports.extend(of_repo(&repo)?),
+            Err(error) if error.is::<NotAGitCheckout>() => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(reports)
 }

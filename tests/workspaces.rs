@@ -1323,6 +1323,49 @@ fn list_all_covers_every_hub_cw_has_seen() {
     assert_eq!(entries[0]["name"], "listed");
 }
 
+fn delete_files_keeping_directories(folder: &Path) {
+    for entry in std::fs::read_dir(folder).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            delete_files_keeping_directories(&path);
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+}
+
+#[test]
+fn list_all_skips_a_hub_whose_git_folder_was_emptied() {
+    let fixture = Fixture::new("");
+    let gutted_workspace = fixture.new_workspace("gutted");
+    let other_hub = fixture.hub.with_file_name("Other");
+    fixture.git(
+        &fixture.home,
+        &[
+            "clone",
+            "--quiet",
+            &fixture.origin.to_string_lossy(),
+            &other_hub.to_string_lossy(),
+        ],
+    );
+    let output = fixture.cw(&other_hub, &["new", "kept"]);
+    assert_success(&output);
+    let kept_workspace = PathBuf::from(stdout(&output).trim());
+    delete_files_keeping_directories(&fixture.hub.join(".git"));
+
+    let output = fixture.cw(&fixture.home, &["list", "--all", "--json"]);
+    assert_success(&output);
+    let listed: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    let paths: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(paths, [kept_workspace.to_string_lossy().as_ref()]);
+    assert!(gutted_workspace.is_dir());
+}
+
 #[test]
 fn land_outside_a_workspace_explains_itself() {
     let fixture = Fixture::new("");
