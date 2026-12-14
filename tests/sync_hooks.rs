@@ -184,3 +184,25 @@ fn a_fast_forward_sync_runs_post_merge() {
     assert_eq!(fixture.git(&fixture.hub, &["rev-parse", "HEAD"]), onto);
     assert_eq!(ran, ["post-merge 0 []"]);
 }
+
+#[test]
+fn a_sync_with_index_entries_that_carry_no_stat_data_is_not_refused() {
+    let fixture = Fixture::new();
+    fixture.commit(&fixture.hub, "local.txt", "local\n", "unpushed");
+    let onto = fixture.push_from_elsewhere("shared.txt", "theirs\n", "landed elsewhere");
+    let entries = fixture.git(&fixture.hub, &["ls-files", "--stage"]);
+    let mut update = Command::new("git")
+        .args(["update-index", "--index-info"])
+        .current_dir(&fixture.hub)
+        .env("GIT_CONFIG_GLOBAL", &fixture.gitconfig)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::io::Write::write_all(&mut update.stdin.take().unwrap(), entries.as_bytes()).unwrap();
+    assert!(update.wait().unwrap().success());
+
+    fixture.sync_logging_hooks();
+
+    assert_eq!(fixture.git(&fixture.hub, &["rev-parse", "HEAD~1"]), onto);
+}

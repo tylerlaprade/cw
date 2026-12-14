@@ -117,6 +117,9 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
             _ => bail!("git rev-list --cherry-mark printed an unmarked line: {line}"),
         }
     }
+    command(&repo.top)
+        .args(["update-index", "-q", "--refresh"])
+        .output()?;
     let check = command(&repo.top)
         .args(["read-tree", "-m", "-u", "-n", &old, &new])
         .output()?;
