@@ -1,6 +1,6 @@
 use crate::cli::Outcome;
 use crate::config::Config;
-use crate::git::{Repo, changes, fetch, has_commit, is_ancestor, run_in};
+use crate::git::{Repo, changes, fetch, has_commit, is_ancestor, patch_key, run_in};
 use crate::procs::CwdTable;
 use crate::slug::slugify;
 use crate::{archive, index, warm};
@@ -30,8 +30,40 @@ pub struct Meta {
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct LandHold {
-    pub commits: Vec<String>,
+    #[serde(default)]
+    pub held: Vec<HeldCommit>,
     pub reason: String,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct HeldCommit {
+    pub patch: String,
+    pub commit: String,
+    pub subject: String,
+}
+
+impl HeldCommit {
+    pub fn of(dir: &Path, commit: &str) -> Result<Self> {
+        Ok(Self {
+            patch: patch_key(dir, commit)?,
+            commit: commit.to_string(),
+            subject: run_in(dir, &["log", "-1", "--format=%s", commit])?,
+        })
+    }
+
+    pub fn describe(&self) -> String {
+        format!(
+            "{} {}",
+            &self.commit[..12.min(self.commit.len())],
+            self.subject
+        )
+    }
+}
+
+impl LandHold {
+    pub fn holds(&self, patch: &str) -> bool {
+        self.held.iter().any(|held| held.patch == patch)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -100,12 +132,26 @@ impl Workspace {
         if revisions.is_empty() {
             bail!("there are no unlanded commits to hold");
         }
+        let held = revisions
+            .lines()
+            .map(|commit| HeldCommit::of(&self.folder, commit))
+            .collect::<Result<Vec<_>>>()?;
         self.update_meta(|meta| {
             meta.land_hold = Some(LandHold {
-                commits: revisions.lines().map(str::to_string).collect(),
+                held,
                 reason: reason.to_string(),
             });
         })
+    }
+
+    pub fn unlanded_patches(&self) -> Result<Vec<(String, String)>> {
+        run_in(
+            &self.folder,
+            &["rev-list", &format!("{}..HEAD", self.upstream())],
+        )?
+        .lines()
+        .map(|commit| Ok((commit.to_string(), patch_key(&self.folder, commit)?)))
+        .collect()
     }
 
     pub fn release_land_hold(&mut self) -> Result<()> {
@@ -115,21 +161,39 @@ impl Workspace {
     pub fn replay_land_hold(
         &mut self,
         replayed: &std::collections::HashMap<&str, String>,
+        landed: &[&str],
     ) -> Result<()> {
         let expected = self.meta.land_hold.clone();
+        let Some(hold) = &expected else {
+            return Ok(());
+        };
+        let mut rekeyed = BTreeMap::new();
+        for (old, new) in replayed {
+            rekeyed.insert(
+                patch_key(&self.folder, old)?,
+                HeldCommit::of(&self.folder, new)?,
+            );
+        }
+        let landed = landed
+            .iter()
+            .map(|commit| patch_key(&self.folder, commit))
+            .collect::<Result<BTreeSet<_>>>()?;
+        let carried: BTreeMap<String, HeldCommit> = hold
+            .held
+            .iter()
+            .filter(|held| !landed.contains(&held.patch))
+            .map(|held| {
+                let moved = rekeyed.get(&held.patch).unwrap_or(held).clone();
+                (moved.patch.clone(), moved)
+            })
+            .collect();
         self.update_meta(|meta| {
             if meta.land_hold != expected {
                 return;
             }
             if let Some(hold) = &mut meta.land_hold {
-                hold.commits = hold
-                    .commits
-                    .iter()
-                    .filter_map(|commit| replayed.get(commit.as_str()).cloned())
-                    .collect::<BTreeSet<_>>()
-                    .into_iter()
-                    .collect();
-                if hold.commits.is_empty() {
+                hold.held = carried.into_values().collect();
+                if hold.held.is_empty() {
                     meta.land_hold = None;
                 }
             }

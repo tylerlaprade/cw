@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, bail};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -83,6 +84,36 @@ pub fn checked(args: &[&str], output: &Output) -> Result<String> {
             String::from_utf8_lossy(&output.stderr).trim()
         )
     }
+}
+
+pub fn patch_key(dir: &Path, commit: &str) -> Result<String> {
+    let diff = command(dir)
+        .args(["diff-tree", "-p", "--root", "--no-ext-diff", commit])
+        .output()
+        .context("starting git")?;
+    let diff = checked(&["diff-tree", "-p", commit], &diff)?;
+    let mut child = command(dir)
+        .args(["patch-id", "--stable"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("starting git patch-id")?;
+    child
+        .stdin
+        .take()
+        .context("git patch-id has no input")?
+        .write_all(diff.as_bytes())
+        .context("feeding git patch-id")?;
+    let printed = checked(
+        &["patch-id", "--stable"],
+        &child.wait_with_output().context("running git patch-id")?,
+    )?;
+    if let Some(id) = printed.split_whitespace().next() {
+        return Ok(id.to_string());
+    }
+    let author = run_in(dir, &["log", "-1", "--format=%ae %at", commit])?;
+    Ok(format!("empty {author}"))
 }
 
 pub fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool> {

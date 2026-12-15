@@ -1463,3 +1463,65 @@ fn a_hold_expires_when_sync_finds_the_change_already_landed() {
     );
     assert!(fixture.status(&workspace)["land_hold"].is_null());
 }
+
+#[test]
+fn a_reworded_held_commit_stays_held() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("reworded");
+    commit_file(
+        &fixture,
+        &workspace,
+        "demo.txt",
+        "scaffold\n",
+        "demo scaffold",
+    );
+    assert_success(&fixture.cw(&workspace, &["hold", "wait for the demo"]));
+    fixture.git(
+        &workspace,
+        &["commit", "--amend", "-m", "reworded scaffold"],
+    );
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait for the demo");
+}
+
+#[test]
+fn a_held_commit_rebased_by_git_stays_held() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("rebased");
+    commit_file(
+        &fixture,
+        &workspace,
+        "demo.txt",
+        "scaffold\n",
+        "demo scaffold",
+    );
+    assert_success(&fixture.cw(&workspace, &["hold", "wait for the demo"]));
+    fixture.push_from_elsewhere("upstream.txt", "change\n", "another change");
+    fixture.git(&workspace, &["fetch", "--quiet", "origin"]);
+    fixture.git(&workspace, &["rebase", "--quiet", "origin/master"]);
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait for the demo");
+}
+
+#[test]
+fn land_refuses_when_the_hold_matches_no_commit_and_names_what_it_recorded() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("stale");
+    commit_file(
+        &fixture,
+        &workspace,
+        "demo.txt",
+        "scaffold\n",
+        "demo scaffold",
+    );
+    assert_success(&fixture.cw(&workspace, &["hold", "wait for the demo"]));
+    std::fs::write(workspace.join("demo.txt"), "changed scaffold\n").unwrap();
+    fixture.git(
+        &workspace,
+        &["commit", "--quiet", "-a", "--amend", "-m", "demo scaffold"],
+    );
+    let refused = fixture.cw(&workspace, &["land"]);
+    assert_code(&refused, 1);
+    let printed = stdout(&refused);
+    assert!(printed.contains("wait for the demo"), "{printed}");
+    assert!(printed.contains("demo scaffold"), "{printed}");
+    assert_eq!(fixture.origin_subjects(), ["start"]);
+}

@@ -70,19 +70,21 @@ impl Report {
         .parse()
         .unwrap_or(0);
         let edits = changes(&workspace.folder)?;
-        let land_hold = crate::sync_rebase::active_hold(workspace)?.or_else(|| {
-            workspace
-                .meta
-                .land_hold
-                .as_ref()
-                .filter(|hold| {
-                    !unlanded.is_empty()
-                        && unlanded
+        let land_hold = match crate::sync_rebase::active_hold(workspace)? {
+            Some(reason) => Some(reason),
+            None => match &workspace.meta.land_hold {
+                Some(hold)
+                    if !unlanded.is_empty()
+                        && workspace
+                            .unlanded_patches()?
                             .iter()
-                            .all(|commit| hold.commits.contains(&commit.sha))
-                })
-                .map(|hold| hold.reason.clone())
-        });
+                            .all(|(_, patch)| hold.holds(patch)) =>
+                {
+                    Some(hold.reason.clone())
+                }
+                _ => None,
+            },
+        };
         Ok(Self {
             workspace: true,
             hub: Some(hub.to_path_buf()),

@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::git::{
     Repo, changes, command, fetch, is_ancestor, operation_in_progress, run_in, unresolved,
 };
-use crate::workspace::{self, LandStep, Workspace};
+use crate::workspace::{self, HeldCommit, LandStep, Workspace};
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -154,7 +154,7 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
     if let Some(workspace) = workspace
         && workspace.meta.land_hold.is_some()
     {
-        workspace.replay_land_hold(&replayed)?;
+        workspace.replay_land_hold(&replayed, &already_there)?;
     }
     if already_there.is_empty() {
         println!("replayed this branch's unpushed commits onto {upstream}");
@@ -285,6 +285,29 @@ fn report_conflict(repo: &Repo, upstream: &str, commit: &str, files: &[String]) 
     Ok(())
 }
 
+fn hold_refusal(workspace: &Workspace) -> Result<Option<String>> {
+    let Some(hold) = &workspace.meta.land_hold else {
+        return Ok(None);
+    };
+    let unlanded = workspace.unlanded_patches()?;
+    if unlanded.is_empty() {
+        return Ok(None);
+    }
+    if unlanded.iter().any(|(_, patch)| hold.holds(patch)) {
+        return Ok(None);
+    }
+    let recorded: Vec<String> = hold.held.iter().map(HeldCommit::describe).collect();
+    let recorded = recorded
+        .iter()
+        .map(|line| format!("  {line}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(Some(format!(
+        "the hold ({}) matches none of this branch's commits, so cw cannot tell what it protects. It recorded:\n{recorded}\nrun cw unhold to drop it, or cw hold again to hold the current commits",
+        hold.reason
+    )))
+}
+
 pub fn land(repo: &Repo, config: &Config, commit: &Commit) -> Result<Outcome> {
     let mut workspace = workspace::current(repo)?.context(
         "cw land runs inside a workspace made by cw new; in the main checkout, commit and push as before, and cw sync keeps it current",
@@ -299,6 +322,10 @@ pub fn land(repo: &Repo, config: &Config, commit: &Commit) -> Result<Outcome> {
         }
         Some(operation) => bail!("a {operation} is in progress here; finish it before cw land"),
         None => {}
+    }
+    if let Some(refusal) = hold_refusal(&workspace)? {
+        println!("{refusal}");
+        return Ok(Outcome::Failed);
     }
     if commit.paths.is_empty() && (!commit.messages.is_empty() || commit.message_file.is_some()) {
         bail!("a commit message needs the paths to commit; name them after the message");

@@ -1,5 +1,7 @@
 use crate::cli::Outcome;
-use crate::git::{Repo, command, is_ancestor, operation_in_progress, run_in, unresolved};
+use crate::git::{
+    Repo, command, is_ancestor, operation_in_progress, patch_key, run_in, unresolved,
+};
 use crate::workspace::{LandHold, Workspace};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -214,7 +216,7 @@ fn finish(folder: &Path, directory: &Path, workspace: Option<&mut Workspace>) ->
                 .iter()
                 .map(|(old, new)| (old.as_str(), new.clone()))
                 .collect();
-            workspace.replay_land_hold(&borrowed)?;
+            workspace.replay_land_hold(&borrowed, &[])?;
         }
     }
     cleanup(directory, &locked.file)
@@ -238,8 +240,12 @@ pub fn active_hold(workspace: &Workspace) -> Result<Option<String>> {
     if active(&workspace.git_dir, job)?
         && let Some(hold) = &job.hold
         && workspace.meta.land_hold.as_ref() == Some(hold)
-        && job.picks.iter().all(|commit| hold.commits.contains(commit))
     {
+        for commit in &job.picks {
+            if !hold.holds(&patch_key(&workspace.folder, commit)?) {
+                return Ok(None);
+            }
+        }
         return Ok(Some(hold.reason.clone()));
     }
     Ok(None)
