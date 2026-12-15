@@ -61,8 +61,9 @@ that remove kept.
 
 When someone needs to try or approve the current commits before they land,
 run `cw hold "waiting for a playtest"`. The hold appears in status and list
-as `land_hold`, applies to the commits recorded at that point and follows them
-through `cw sync`. Run `cw hold` again to include new or rewritten commits.
+as `land_hold` while any recorded commit is unlanded, follows those commits
+through rewording, rebasing and `cw sync`, and makes `cw land` refuse, naming
+them, until `cw unhold`. Run `cw hold` again to include new commits.
 `cw unhold` releases the hold, and a successful `cw land` clears it.
 
 `cw land` needs a clean tree apart from the paths it is given, so the gate

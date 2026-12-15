@@ -78,7 +78,7 @@ impl Report {
                         && workspace
                             .unlanded_patches()?
                             .iter()
-                            .all(|(_, patch)| hold.holds(patch)) =>
+                            .any(|(_, patch)| hold.holds(patch)) =>
                 {
                     Some(hold.reason.clone())
                 }

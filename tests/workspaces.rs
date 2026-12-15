@@ -752,7 +752,7 @@ fn clean_sync_conflict_keeps_the_workspace_whole_series_and_hold_after_plain_con
         &workspace,
         &["commit", "--allow-empty", "-m", "new unheld work"],
     );
-    assert!(fixture.status(&workspace)["land_hold"].is_null());
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait for the demo");
 }
 
 #[test]
@@ -863,7 +863,7 @@ fn an_existing_sync_state_directory_is_not_overwritten_or_removed() {
 }
 
 #[test]
-fn unheld_work_added_after_plain_continue_is_not_absorbed_into_the_old_hold() {
+fn unheld_work_added_after_plain_continue_leaves_the_old_commits_held() {
     let fixture = Fixture::new("");
     let (workspace, _) = conflicted_held_series(&fixture);
     finish_series_rebase(&fixture, &workspace);
@@ -871,7 +871,7 @@ fn unheld_work_added_after_plain_continue_is_not_absorbed_into_the_old_hold() {
         &workspace,
         &["commit", "--allow-empty", "-m", "new unheld work"],
     );
-    assert!(fixture.status(&workspace)["land_hold"].is_null());
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait for the demo");
 }
 
 #[test]
@@ -1411,7 +1411,7 @@ fn hold_names_the_exact_commits_and_unhold_does_not_land() {
     assert_eq!(listed[0]["land_hold"], "wait for review");
 
     fixture.git(&workspace, &["commit", "--allow-empty", "-m", "unreviewed"]);
-    assert!(fixture.status(&workspace)["land_hold"].is_null());
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait for review");
     assert_success(&fixture.cw(&workspace, &["hold", "wait for both changes"]));
     assert_eq!(
         fixture.status(&workspace)["land_hold"],
@@ -1435,6 +1435,8 @@ fn syncing_preserves_replayed_held_commits_and_landing_clears_the_hold() {
     assert_success(&fixture.cw(&workspace, &["sync"]));
     assert_eq!(fixture.status(&workspace)["land_hold"], "wait for review");
 
+    assert_code(&fixture.cw(&workspace, &["land"]), 1);
+    assert_success(&fixture.cw(&workspace, &["unhold"]));
     assert_success(&fixture.cw(&workspace, &["land"]));
     assert!(fixture.status(&workspace)["land_hold"].is_null());
     fixture.git(&workspace, &["commit", "--allow-empty", "-m", "new work"]);
@@ -1523,5 +1525,27 @@ fn land_refuses_when_the_hold_matches_no_commit_and_names_what_it_recorded() {
     let printed = stdout(&refused);
     assert!(printed.contains("wait for the demo"), "{printed}");
     assert!(printed.contains("demo scaffold"), "{printed}");
+    assert_eq!(fixture.origin_subjects(), ["start"]);
+}
+
+#[test]
+fn commits_added_on_top_of_held_ones_keep_them_held_and_land_refuses_naming_them() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("added");
+    commit_file(
+        &fixture,
+        &workspace,
+        "demo.txt",
+        "scaffold\n",
+        "demo scaffold",
+    );
+    assert_success(&fixture.cw(&workspace, &["hold", "wait for the demo"]));
+    commit_file(&fixture, &workspace, "band.txt", "band\n", "band work");
+    assert_eq!(fixture.status(&workspace)["land_hold"], "wait for the demo");
+    let refused = fixture.cw(&workspace, &["land"]);
+    assert_code(&refused, 1);
+    let printed = stdout(&refused);
+    assert!(printed.contains("demo scaffold"), "{printed}");
+    assert!(!printed.contains("band work"), "{printed}");
     assert_eq!(fixture.origin_subjects(), ["start"]);
 }

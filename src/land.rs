@@ -293,8 +293,21 @@ fn hold_refusal(workspace: &Workspace) -> Result<Option<String>> {
     if unlanded.is_empty() {
         return Ok(None);
     }
-    if unlanded.iter().any(|(_, patch)| hold.holds(patch)) {
-        return Ok(None);
+    let held_here = unlanded
+        .iter()
+        .filter(|(_, patch)| hold.holds(patch))
+        .map(|(commit, _)| HeldCommit::of(&workspace.folder, commit).map(|held| held.describe()))
+        .collect::<Result<Vec<_>>>()?;
+    if !held_here.is_empty() {
+        return Ok(Some(format!(
+            "cw land would push commits held for: {}\n{}\nrun cw unhold to release them, then land",
+            hold.reason,
+            held_here
+                .iter()
+                .map(|line| format!("  {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        )));
     }
     let recorded: Vec<String> = hold.held.iter().map(HeldCommit::describe).collect();
     let recorded = recorded
