@@ -1,0 +1,15 @@
+#!/bin/bash
+# Usage: check
+# Checks formatting, lint and the tests. The maintainer's Mac runs it before each push.
+set -uo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")" || exit
+failed=0
+run() {
+  echo "--- $*"
+  "$@" || failed=1
+}
+run shellcheck check
+run cargo fmt --check
+run cargo clippy --all-targets -- -D warnings
+run cargo test
+exit "$failed"
