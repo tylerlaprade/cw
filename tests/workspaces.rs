@@ -1517,6 +1517,61 @@ fn list_all_covers_every_hub_cw_has_seen() {
     assert_eq!(entries[0]["name"], "listed");
 }
 
+#[test]
+fn a_missing_base_keeps_the_workspace_and_does_not_hide_its_neighbors() {
+    let fixture = Fixture::new("");
+    fixture.git(&fixture.hub, &["push", "origin", "HEAD:trial"]);
+    let made = fixture.cw(&fixture.hub, &["new", "work", "--base", "trial"]);
+    assert_success(&made);
+    let work = PathBuf::from(stdout(&made).trim());
+    let neighbor = fixture.new_workspace("neighbor");
+    commit_file(&fixture, &work, "a", "one", "first");
+    commit_file(&fixture, &work, "b", "two", "second");
+    assert_success(&fixture.cw(&work, &["hold", "waiting"]));
+    fixture.git(&fixture.hub, &["push", "origin", "--delete", "trial"]);
+
+    let output = fixture.cw(&fixture.home, &["list", "--all", "--json"]);
+    assert_success(&output);
+    let listed: Value = serde_json::from_str(&stdout(&output)).unwrap();
+    assert_eq!(listed.as_array().unwrap().len(), 2);
+    let report = fixture.status(&work);
+    assert_eq!(listed[0], report);
+    assert_eq!(report["missing_base"], "origin/trial is gone");
+    assert_eq!(report["land_hold"], "waiting");
+    assert_eq!(report["unlanded"].as_array().unwrap().len(), 2);
+    assert_eq!(report["unlanded"][0]["subject"], "second");
+    assert_eq!(report["unlanded"][1]["subject"], "first");
+    assert_eq!(listed[1], fixture.status(&neighbor));
+    assert!(listed[1]["missing_base"].is_null());
+    let text = fixture.cw(&fixture.hub, &["list"]);
+    assert_success(&text);
+    assert!(stdout(&text).contains("origin/trial is gone"));
+    let cleanup = fixture.cw(&fixture.hub, &["cleanup"]);
+    assert_success(&cleanup);
+    assert!(stdout(&cleanup).contains("origin/trial is gone"));
+    assert!(work.is_dir());
+    assert!(!neighbor.exists());
+}
+
+#[test]
+fn a_missing_base_keeps_even_a_workspace_with_no_local_commits() {
+    let fixture = Fixture::new("");
+    let work = fixture.new_workspace("work");
+    fixture.git(
+        &fixture.hub,
+        &["update-ref", "-d", "refs/remotes/origin/master"],
+    );
+    let report = fixture.status(&work);
+    assert_eq!(
+        report["unlanded"][0]["sha"],
+        fixture.git(&work, &["rev-parse", "HEAD"])
+    );
+    let remove = fixture.cw(&fixture.hub, &["remove", "work"]);
+    assert_code(&remove, 3);
+    assert!(stdout(&remove).contains("origin/master is gone"));
+    assert!(work.is_dir());
+}
+
 fn delete_files_keeping_directories(folder: &Path) {
     for entry in std::fs::read_dir(folder).unwrap().flatten() {
         let path = entry.path();

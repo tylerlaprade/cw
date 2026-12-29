@@ -16,10 +16,12 @@ pub struct Report {
     path: Option<PathBuf>,
     number: Option<u32>,
     base: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    missing_base: Option<String>,
     unlanded: Vec<CommitLine>,
     dirty: Vec<String>,
     untracked: Vec<String>,
-    behind: u32,
+    behind: Option<u32>,
     land_error: Option<LandError>,
     land_hold: Option<String>,
 }
@@ -40,21 +42,33 @@ impl Report {
             path: None,
             number: None,
             base: None,
+            missing_base: None,
             unlanded: Vec::new(),
             dirty: Vec::new(),
             untracked: Vec::new(),
-            behind: 0,
+            behind: Some(0),
             land_error: None,
             land_hold: None,
         }
     }
 
     fn of(hub: &Path, workspace: &Workspace) -> Result<Self> {
-        let upstream = workspace.upstream();
-        let log = run_in(
-            &workspace.folder,
-            &["log", "--format=%H%x1f%s", &format!("{upstream}..HEAD")],
-        )?;
+        let folder = &workspace.folder;
+        let format = "--format=%H%x1f%s";
+        let (log, behind) = if let Some(base) = workspace.base_commit()? {
+            let log = run_in(folder, &["log", format, &format!("{base}..HEAD")])?;
+            let count = run_in(folder, &["rev-list", "--count", &format!("HEAD..{base}")])?;
+            (log, Some(count.parse()?))
+        } else {
+            let mut log = run_in(
+                folder,
+                &["log", format, "HEAD", "--not", "--remotes=origin"],
+            )?;
+            if log.is_empty() {
+                log = run_in(folder, &["log", format, "-1", "HEAD"])?;
+            }
+            (log, None)
+        };
         let unlanded: Vec<CommitLine> = log
             .lines()
             .filter_map(|line| line.split_once('\u{1f}'))
@@ -63,16 +77,11 @@ impl Report {
                 subject: subject.to_string(),
             })
             .collect();
-        let behind = run_in(
-            &workspace.folder,
-            &["rev-list", "--count", &format!("HEAD..{upstream}")],
-        )?
-        .parse()
-        .unwrap_or(0);
         let edits = changes(&workspace.folder)?;
         let land_hold = match crate::sync_rebase::active_hold(workspace)? {
             Some(reason) => Some(reason),
             None => match &workspace.meta.land_hold {
+                Some(hold) if behind.is_none() => Some(hold.reason.clone()),
                 Some(hold)
                     if !unlanded.is_empty()
                         && workspace
@@ -93,6 +102,7 @@ impl Report {
             path: Some(workspace.folder.clone()),
             number: Some(workspace.meta.number),
             base: Some(workspace.meta.base.clone()),
+            missing_base: behind.is_none().then(|| workspace.missing_base()),
             unlanded,
             dirty: edits.tracked,
             untracked: edits.untracked,
@@ -108,13 +118,16 @@ impl Report {
             return "not inside a cw workspace\n".to_string();
         };
         let _ = writeln!(text, "{name} at {}", path.display());
-        let _ = writeln!(
-            text,
-            "  {} unlanded commit(s), {} behind origin/{}",
-            self.unlanded.len(),
-            self.behind,
-            self.base.as_deref().unwrap_or("?")
-        );
+        if let Some(reason) = &self.missing_base {
+            let _ = writeln!(text, "  {reason}, treating these commits as unlanded:");
+        } else if let Some(behind) = self.behind {
+            let _ = writeln!(
+                text,
+                "  {} unlanded commit(s), {behind} behind origin/{}",
+                self.unlanded.len(),
+                self.base.as_deref().unwrap_or("?")
+            );
+        }
         for commit in &self.unlanded {
             let _ = writeln!(
                 text,

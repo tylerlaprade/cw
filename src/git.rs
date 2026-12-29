@@ -127,16 +127,17 @@ pub fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> Result<bool>
 }
 
 pub fn has_commit(dir: &Path, name: &str) -> Result<bool> {
-    let output = command(dir)
-        .args([
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{name}^{{commit}}"),
-        ])
-        .output()
-        .context("starting git")?;
-    Ok(output.status.success())
+    Ok(resolve_commit(dir, name)?.is_some())
+}
+
+pub fn resolve_commit(dir: &Path, name: &str) -> Result<Option<String>> {
+    let revision = format!("{name}^{{commit}}");
+    let args = ["rev-parse", "--verify", "--quiet", &revision];
+    let output = command(dir).args(args).output().context("starting git")?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    checked(&args, &output).map(Some)
 }
 
 pub fn fetch(dir: &Path, base: &str) -> Result<()> {

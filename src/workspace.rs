@@ -106,6 +106,19 @@ impl Workspace {
         format!("origin/{}", self.meta.base)
     }
 
+    pub fn base_commit(&self) -> Result<Option<String>> {
+        crate::git::resolve_commit(&self.folder, &format!("refs/remotes/{}", self.upstream()))
+    }
+
+    pub fn missing_base(&self) -> String {
+        format!("{} is gone", self.upstream())
+    }
+
+    fn unlanded_revisions(&self) -> Result<String> {
+        let base = self.base_commit()?.with_context(|| self.missing_base())?;
+        run_in(&self.folder, &["rev-list", &format!("{base}..HEAD")])
+    }
+
     fn update_meta(&mut self, change: impl FnOnce(&mut Meta)) -> Result<()> {
         let lock = File::options()
             .write(true)
@@ -125,10 +138,7 @@ impl Workspace {
         if reason.is_empty() {
             bail!("name what the land waits for");
         }
-        let revisions = run_in(
-            &self.folder,
-            &["rev-list", &format!("{}..HEAD", self.upstream())],
-        )?;
+        let revisions = self.unlanded_revisions()?;
         if revisions.is_empty() {
             bail!("there are no unlanded commits to hold");
         }
@@ -145,13 +155,10 @@ impl Workspace {
     }
 
     pub fn unlanded_patches(&self) -> Result<Vec<(String, String)>> {
-        run_in(
-            &self.folder,
-            &["rev-list", &format!("{}..HEAD", self.upstream())],
-        )?
-        .lines()
-        .map(|commit| Ok((commit.to_string(), patch_key(&self.folder, commit)?)))
-        .collect()
+        self.unlanded_revisions()?
+            .lines()
+            .map(|commit| Ok((commit.to_string(), patch_key(&self.folder, commit)?)))
+            .collect()
     }
 
     pub fn release_land_hold(&mut self) -> Result<()> {
@@ -732,7 +739,14 @@ pub fn verdict(workspace: &Workspace, table: &CwdTable) -> Result<Verdict> {
             files.join(", ")
         )));
     }
-    let unlanded = unlanded_count(workspace)?;
+    let Some(base) = workspace.base_commit()? else {
+        return Ok(Verdict::Keep(workspace.missing_base()));
+    };
+    let unlanded: usize = run_in(
+        &workspace.folder,
+        &["rev-list", "--count", &format!("{base}..HEAD")],
+    )?
+    .parse()?;
     if unlanded > 0 {
         return Ok(Verdict::Keep(format!(
             "{unlanded} commit(s) not on {}",
@@ -748,13 +762,6 @@ pub fn verdict(workspace: &Workspace, table: &CwdTable) -> Result<Verdict> {
         return Ok(Verdict::Keep(format!("in use by {}", who.join(", "))));
     }
     Ok(Verdict::Removable)
-}
-
-pub fn unlanded_count(workspace: &Workspace) -> Result<usize> {
-    let range = format!("{}..HEAD", workspace.upstream());
-    Ok(run_in(&workspace.folder, &["rev-list", "--count", &range])?
-        .parse()
-        .unwrap_or(0))
 }
 
 pub fn remove(
