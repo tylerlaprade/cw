@@ -284,6 +284,18 @@ fn a_failed_gate_keeps_the_commit_and_records_why() {
 }
 
 #[test]
+fn a_gate_that_moves_head_cannot_land_the_new_commit() {
+    let fixture = Fixture::new("[land]\ngate = \"git commit -qm unchecked --allow-empty\"\n");
+    let workspace = fixture.new_workspace("moving");
+    commit_file(&fixture, &workspace, "a.txt", "a", "add a");
+    let output = fixture.cw(&workspace, &["land"]);
+    assert_code(&output, 1);
+    assert!(stdout(&output).contains("HEAD moved"));
+    assert_eq!(fixture.origin_subjects(), ["start"]);
+    assert_eq!(fixture.status(&workspace)["land_error"]["step"], "gate");
+}
+
+#[test]
 fn the_gate_sees_the_base_it_lands_on() {
     let fixture =
         Fixture::new("[land]\ngate = \"git diff --name-only $CW_LAND_BASE HEAD > ../gate-saw\"\n");

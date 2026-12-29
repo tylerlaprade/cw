@@ -372,12 +372,18 @@ pub fn land(repo: &Repo, config: &Config, commit: &Commit) -> Result<Outcome> {
         Base::Stop(outcome) => return Ok(outcome),
         Base::Current | Base::Rebased => {}
     }
+    let mut head = repo.git(&["rev-parse", "HEAD"])?;
     if !gate(&mut workspace, config, None)? {
         return Ok(Outcome::Failed);
     }
     let _turn = take_turn(repo, &workspace)?;
     loop {
-        let passed = run_in(&folder, &["rev-parse", "HEAD"])?;
+        if repo.git(&["rev-parse", "HEAD"])? != head {
+            return gate_failure(
+                &mut workspace,
+                "HEAD moved since the gate started; run cw land again",
+            );
+        }
         match onto_upstream(&mut workspace)? {
             Base::Stop(outcome) => return Ok(outcome),
             Base::Current => {}
@@ -386,12 +392,15 @@ pub fn land(repo: &Repo, config: &Config, commit: &Commit) -> Result<Outcome> {
                     "{} moved since the gate ran; checking what it added",
                     workspace.upstream()
                 );
+                let passed = head;
+                head = repo.git(&["rev-parse", "HEAD"])?;
                 if !gate(&mut workspace, config, Some(&passed))? {
                     return Ok(Outcome::Failed);
                 }
+                continue;
             }
         }
-        if let Some(outcome) = push(&mut workspace)? {
+        if let Some(outcome) = push(&mut workspace, &head)? {
             return Ok(outcome);
         }
     }
@@ -465,19 +474,19 @@ fn take_turn(repo: &Repo, workspace: &Workspace) -> Result<File> {
     Ok(turn)
 }
 
-fn push(workspace: &mut Workspace) -> Result<Option<Outcome>> {
+fn push(workspace: &mut Workspace, head: &str) -> Result<Option<Outcome>> {
     let folder = workspace.folder.clone();
     let upstream = workspace.upstream();
     let landing = run_in(
         &folder,
-        &["log", "--format=  %h %s", &format!("{upstream}..HEAD")],
+        &["log", "--format=  %h %s", &format!("{upstream}..{head}")],
     )?;
     let pushed = command(&folder)
         .args([
             "push",
             "--porcelain",
             "origin",
-            &format!("HEAD:refs/heads/{}", workspace.meta.base),
+            &format!("{head}:refs/heads/{}", workspace.meta.base),
         ])
         .output()?;
     if pushed.status.success() {
@@ -497,6 +506,12 @@ fn push(workspace: &mut Workspace) -> Result<Option<Outcome>> {
     workspace.record_land_error(LandStep::Push, &message)?;
     println!("push failed:\n{message}");
     Ok(Some(Outcome::Failed))
+}
+
+fn gate_failure(workspace: &mut Workspace, message: &str) -> Result<Outcome> {
+    workspace.record_land_error(LandStep::Gate, message)?;
+    println!("{message}");
+    Ok(Outcome::Failed)
 }
 
 fn gate(workspace: &mut Workspace, config: &Config, passed: Option<&str>) -> Result<bool> {

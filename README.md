@@ -74,7 +74,8 @@ them, until `cw unhold`. Run `cw hold` again to include new commits.
 `cw land` needs a clean tree apart from the paths it is given, so the gate
 builds exactly what lands. It commits those paths, fetches origin, rebases onto
 `origin/<base>`, runs `[land] gate` with `CW_LAND_BASE` set to the commit it
-lands on, and pushes `HEAD` to `<base>`.
+lands on, and pushes the exact commit the gate checked to `<base>`. If
+`HEAD` moves during the gate, the land stops.
 
 Gates run side by side, but lands push in turn. To push, a land takes the
 repository's land lock, `cw-land.lock` in the git folder that every workspace
