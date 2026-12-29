@@ -167,7 +167,7 @@ pub fn run(cli: Cli) -> Result<Outcome> {
                 }),
                 paths: paths.iter().map(|path| start.join(path)).collect(),
             };
-            land::land(&repo, &Config::load(&repo)?, &commit)
+            land::land(&repo, &commit)
         }
         Command::Hold { reason } => {
             let repo = Repo::discover(&start)?;

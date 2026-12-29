@@ -77,6 +77,18 @@ builds exactly what lands. It commits those paths, fetches origin, rebases onto
 lands on, and pushes the exact commit the gate checked to `<base>`. If
 `HEAD` moves during the gate, the land stops.
 
+Each time it runs the gate, `cw land` reads `[land] gate` from the
+`.devcli.toml` committed at `CW_LAND_BASE`, the exact base commit it just
+fetched. A change to the gate applies to the next land after it reaches
+the base branch. If the base has no file or no gate, cw runs no gate and
+warns if the local configuration specifies one. An unreadable or invalid
+base configuration stops the land.
+
+The command runs in the workspace, where the commits being checked can
+change a script. Use `git show` to read the script from `CW_LAND_BASE`, as
+in the example below. Read every file the script sources from the same
+commit too.
+
 Gates run side by side, but lands push in turn. To push, a land takes the
 repository's land lock, `cw-land.lock` in the git folder that every workspace
 and the main checkout share, and waits while another land holds it, naming
@@ -185,7 +197,7 @@ file = ".envrc.local"
 line = "export WS_OFFSET={n}"  # {n}, {name} and {slug} are filled in
 
 [land]
-gate = "bin/land-gate"        # run with sh -c in the workspace
+gate = 'script=$(git show "$CW_LAND_BASE:bin/land-gate") && sh -c "$script"'
 
 [remove]
 rebuildable = [".ruff_cache", "__pycache__"]  # a bare name matches that folder anywhere

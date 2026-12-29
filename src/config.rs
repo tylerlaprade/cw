@@ -1,4 +1,4 @@
-use crate::git::{Repo, has_commit};
+use crate::git::{Repo, command, has_commit};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -66,6 +66,44 @@ impl Config {
 
     pub fn load_hub(repo: &Repo) -> Result<Self> {
         Self::load_from([repo.hub.join(FILE)])
+    }
+
+    pub fn land_gate(repo: &Repo, base: &str) -> Result<Option<String>> {
+        let gate = Self::at_commit(repo, base)?.land.gate;
+        if gate.is_none() {
+            let local = Self::load(repo)?;
+            if let Some(path) = local.source
+                && local.land.gate.is_some()
+            {
+                eprintln!(
+                    "cw: not using the gate in {} because {base}:{FILE} has no gate",
+                    path.display()
+                );
+            }
+        }
+        Ok(gate)
+    }
+
+    fn at_commit(repo: &Repo, base: &str) -> Result<Self> {
+        let path = format!("{base}:{FILE}");
+        let mode = repo.git(&["ls-tree", "--format=%(objectmode)", base, "--", FILE])?;
+        match mode.as_str() {
+            "" => return Ok(Self::default()),
+            "100644" | "100755" => {}
+            _ => bail!("{path} is not a regular file"),
+        }
+        let blob = command(&repo.top)
+            .args(["cat-file", "blob", &path])
+            .output()
+            .with_context(|| format!("reading {path}"))?;
+        if !blob.status.success() {
+            bail!(
+                "reading {path} failed: {}",
+                String::from_utf8_lossy(&blob.stderr).trim()
+            );
+        }
+        let text = std::str::from_utf8(&blob.stdout).with_context(|| format!("reading {path}"))?;
+        toml::from_str(text).with_context(|| format!("parsing {path}"))
     }
 
     fn load_from(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {

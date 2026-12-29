@@ -44,13 +44,13 @@ impl Fixture {
         )
         .unwrap();
         std::fs::write(fixture.hub.join("shared.txt"), "one\ntwo\nthree\n").unwrap();
+        if !config.is_empty() {
+            std::fs::write(fixture.hub.join(".devcli.toml"), config).unwrap();
+        }
         fixture.git(&fixture.hub, &["add", "."]);
         fixture.git(&fixture.hub, &["commit", "--quiet", "-m", "start"]);
         fixture.git(&fixture.hub, &["push", "--quiet", "origin", "master"]);
         fixture.git(&fixture.hub, &["remote", "set-head", "origin", "master"]);
-        if !config.is_empty() {
-            std::fs::write(fixture.hub.join(".devcli.toml"), config).unwrap();
-        }
         fixture
     }
 
@@ -267,9 +267,111 @@ fn landing_refuses_edits_left_out_of_the_commit() {
     assert_eq!(fixture.origin_subjects(), ["start"]);
 }
 
+const REJECT: &str = "[land]\ngate = 'exit 7'\n";
+const SCRIPT_GATE: &str = "[land]\ngate = 'sh ../gate.sh'\n";
+
+#[test]
+fn a_stale_workspace_and_hub_pick_up_the_new_base_gate() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("stale");
+    fixture.push_from_elsewhere(".devcli.toml", REJECT, "require gate");
+    commit_file(&fixture, &workspace, "a.txt", "a", "add a");
+
+    let output = fixture.cw(&workspace, &["land"]);
+    assert_code(&output, 1);
+    assert!(stdout(&output).contains("gate: exit 7"));
+    assert_eq!(fixture.origin_subjects(), ["require gate", "start"]);
+}
+
+#[test]
+fn a_candidate_cannot_replace_the_base_gate_with_true() {
+    let fixture = Fixture::new(REJECT);
+    let workspace = fixture.new_workspace("change");
+    commit_file(
+        &fixture,
+        &workspace,
+        ".devcli.toml",
+        "[land]\ngate = 'true'\n",
+        "change gate",
+    );
+
+    let output = fixture.cw(&workspace, &["land"]);
+    assert_code(&output, 1);
+    assert!(stdout(&output).contains("gate: exit 7"));
+    assert_eq!(fixture.origin_subjects(), ["start"]);
+}
+
+#[test]
+fn a_gate_read_with_git_show_survives_an_emptied_workspace_script() {
+    let fixture = Fixture::new(
+        r#"[land]
+gate = 'script=$(git show "$CW_LAND_BASE:gate.sh") && sh -c "$script"'
+"#,
+    );
+    fixture.push_from_elsewhere("gate.sh", "echo rejected; exit 7\n", "add script");
+    let workspace = fixture.new_workspace("empty");
+    commit_file(&fixture, &workspace, "gate.sh", "", "empty script");
+
+    let output = fixture.cw(&workspace, &["land"]);
+    assert_code(&output, 1);
+    assert!(stdout(&output).lines().any(|line| line == "rejected"));
+    assert_eq!(fixture.origin_subjects(), ["add script", "start"]);
+}
+
+#[test]
+fn a_workspace_only_gate_warns_and_does_not_run() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("first");
+    commit_file(&fixture, &workspace, ".devcli.toml", REJECT, "require gate");
+
+    let output = fixture.cw(&workspace, &["land"]);
+    assert_success(&output);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("not using"));
+    assert_eq!(fixture.origin_subjects(), ["require gate", "start"]);
+}
+
+#[test]
+fn a_new_base_gets_its_own_gate_after_rebase() {
+    let fixture = Fixture::new(SCRIPT_GATE);
+    let workspace = fixture.new_workspace("race");
+    commit_file(
+        &fixture,
+        &fixture.hub,
+        ".devcli.toml",
+        REJECT,
+        "replace gate",
+    );
+    std::fs::write(
+        workspace.with_file_name("gate.sh"),
+        "git -C ../Hub push -q origin master\n",
+    )
+    .unwrap();
+    commit_file(&fixture, &workspace, "a.txt", "a", "add a");
+
+    let output = fixture.cw(&workspace, &["land"]);
+    assert_code(&output, 1);
+    assert!(stdout(&output).contains("gate: exit 7"));
+    assert_eq!(fixture.origin_subjects(), ["replace gate", "start"]);
+}
+
+#[test]
+fn malformed_base_config_stops_the_land() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("invalid");
+    fixture.push_from_elsewhere(".devcli.toml", "[land", "bad config");
+    commit_file(&fixture, &workspace, "a.txt", "a", "add a");
+
+    let output = fixture.cw(&workspace, &["land"]);
+    assert!(!output.status.success());
+    let error = String::from_utf8_lossy(&output.stderr);
+    let base = fixture.git(&fixture.origin, &["rev-parse", "master"]);
+    assert!(error.contains(&format!("{base}:.devcli.toml")), "{error}");
+    assert_eq!(fixture.origin_subjects(), ["bad config", "start"]);
+}
+
 #[test]
 fn a_failed_gate_keeps_the_commit_and_records_why() {
-    let fixture = Fixture::new("[land]\ngate = \"exit 7\"\n");
+    let fixture = Fixture::new(REJECT);
     let workspace = fixture.new_workspace("gated");
     std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
 
@@ -285,7 +387,7 @@ fn a_failed_gate_keeps_the_commit_and_records_why() {
 
 #[test]
 fn a_stale_gate_retries_on_each_new_base_without_claiming_a_pass() {
-    let fixture = Fixture::new("[land]\ngate = \"sh ../gate.sh\"\n");
+    let fixture = Fixture::new(SCRIPT_GATE);
     let workspace = fixture.new_workspace("stale");
     std::fs::write(
         workspace.with_file_name("gate.sh"),
@@ -323,7 +425,7 @@ exit 75
 #[test]
 fn a_stale_gate_fails_if_origin_stayed_put_or_went_backwards() {
     for rewind in [false, true] {
-        let fixture = Fixture::new("[land]\ngate = \"sh ../gate.sh\"\n");
+        let fixture = Fixture::new(SCRIPT_GATE);
         fixture.push_from_elsewhere("b.txt", "b", "add b");
         let workspace = fixture.new_workspace("stale");
         let change = if rewind {
@@ -399,8 +501,8 @@ fn a_conflicting_land_stops_and_continues_after_resolution() {
 
 #[test]
 fn a_push_race_rebases_and_runs_the_gate_again() {
-    let fixture = Fixture::new("");
-    let racer = fixture.home.join("race.sh");
+    let fixture = Fixture::new(SCRIPT_GATE);
+    let racer = fixture.hub.with_file_name("gate.sh");
     let marker = fixture.home.join("raced");
     let elsewhere = fixture.home.join("racer-clone");
     fixture.git(
@@ -421,11 +523,6 @@ fn a_push_race_rebases_and_runs_the_gate_again() {
         ),
     )
     .unwrap();
-    std::fs::write(
-        fixture.hub.join(".devcli.toml"),
-        format!("[land]\ngate = \"sh '{}'\"\n", racer.display()),
-    )
-    .unwrap();
     let workspace = fixture.new_workspace("racing");
     std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
 
@@ -436,7 +533,7 @@ fn a_push_race_rebases_and_runs_the_gate_again() {
 }
 
 fn gate_logging_to(fixture: &Fixture, log: &Path, during_first_gate_of_second: &str) {
-    let gate = fixture.home.join("gate.sh");
+    let gate = fixture.hub.with_file_name("gate.sh");
     std::fs::write(
         &gate,
         format!(
@@ -445,16 +542,11 @@ fn gate_logging_to(fixture: &Fixture, log: &Path, during_first_gate_of_second: &
         ),
     )
     .unwrap();
-    std::fs::write(
-        fixture.hub.join(".devcli.toml"),
-        format!("[land]\ngate = \"sh '{}'\"\n", gate.display()),
-    )
-    .unwrap();
 }
 
 #[test]
 fn a_land_that_loses_the_race_rechecks_only_what_the_winner_added() {
-    let fixture = Fixture::new("");
+    let fixture = Fixture::new(SCRIPT_GATE);
     let log = fixture.home.join("gate.log");
     let first = fixture.hub.with_file_name("Hub-first");
     gate_logging_to(
@@ -488,7 +580,7 @@ fn a_killed_land_frees_the_turn_for_the_land_waiting_on_it() {
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    let fixture = Fixture::new("");
+    let fixture = Fixture::new(SCRIPT_GATE);
     let holding = fixture.home.join("holding");
     let elsewhere = fixture.home.join("racer-clone");
     fixture.git(
@@ -500,7 +592,7 @@ fn a_killed_land_frees_the_turn_for_the_land_waiting_on_it() {
             &elsewhere.to_string_lossy(),
         ],
     );
-    let gate = fixture.home.join("gate.sh");
+    let gate = fixture.hub.with_file_name("gate.sh");
     std::fs::write(
         &gate,
         format!(
@@ -508,11 +600,6 @@ fn a_killed_land_frees_the_turn_for_the_land_waiting_on_it() {
             holding = holding.display(),
             elsewhere = elsewhere.display()
         ),
-    )
-    .unwrap();
-    std::fs::write(
-        fixture.hub.join(".devcli.toml"),
-        format!("[land]\ngate = \"sh '{}'\"\n", gate.display()),
     )
     .unwrap();
     let holder = fixture.new_workspace("holder");

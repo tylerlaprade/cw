@@ -322,7 +322,7 @@ fn hold_refusal(workspace: &Workspace) -> Result<Option<String>> {
     )))
 }
 
-pub fn land(repo: &Repo, config: &Config, commit: &Commit) -> Result<Outcome> {
+pub fn land(repo: &Repo, commit: &Commit) -> Result<Outcome> {
     let mut workspace = workspace::current(repo)?.context(
         "cw land runs inside a workspace made by cw new; in the main checkout, commit and push as before, and cw sync keeps it current",
     )?;
@@ -379,7 +379,7 @@ pub fn land(repo: &Repo, config: &Config, commit: &Commit) -> Result<Outcome> {
             return Ok(outcome);
         }
         let head = repo.git(&["rev-parse", "HEAD"])?;
-        let result = gate(&mut workspace, config, &base, passed.as_deref())?;
+        let result = gate(&mut workspace, repo, &base, passed.as_deref())?;
         if result == Gate::Failed {
             return Ok(Outcome::Failed);
         }
@@ -541,18 +541,13 @@ fn gate_failure(workspace: &mut Workspace, message: &str) -> Result<Outcome> {
     Ok(Outcome::Failed)
 }
 
-fn gate(
-    workspace: &mut Workspace,
-    config: &Config,
-    base: &str,
-    passed: Option<&str>,
-) -> Result<Gate> {
-    let Some(gate) = &config.land.gate else {
+fn gate(workspace: &mut Workspace, repo: &Repo, base: &str, passed: Option<&str>) -> Result<Gate> {
+    let Some(gate) = Config::land_gate(repo, base)? else {
         return Ok(Gate::Passed);
     };
     println!("gate: {gate}");
     let mut run = Command::new("sh");
-    run.args(["-c", gate])
+    run.args(["-c", &gate])
         .current_dir(&workspace.folder)
         .env("CW_LAND_BASE", base)
         .env("CW_WORKSPACE", &workspace.folder);
