@@ -29,6 +29,12 @@ enum Command {
         /// and a different session with the same name gets a fresh one.
         #[arg(long, value_name = "ID")]
         session: Option<String>,
+        #[arg(
+            long,
+            value_name = "BRANCH",
+            help = "Use this branch on origin as the workspace's base"
+        )]
+        base: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -104,11 +110,11 @@ pub fn run(cli: Cli) -> Result<Outcome> {
         Command::New {
             name,
             session,
+            base,
             json,
         } => {
             let repo = Repo::discover(&start)?;
-            let config = Config::load_hub(&repo)?;
-            let made = workspace::new(&repo, &config, &name, session.as_deref())?;
+            let made = workspace::new(&repo, &name, session.as_deref(), base)?;
             print_made(&made, json)?;
             Ok(Outcome::Done)
         }

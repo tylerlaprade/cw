@@ -197,6 +197,36 @@ fn new_makes_a_warm_numbered_worktree_and_reuses_it() {
 }
 
 #[test]
+fn new_stores_the_requested_base_and_refuses_to_change_it_on_reuse() {
+    let fixture = Fixture::new("[workspace]\nbase_branch = \"master\"\n");
+    commit_file(&fixture, &fixture.hub, "release.txt", "v1", "release");
+    fixture.git(&fixture.hub, &["push", "origin", "HEAD:release/v1"]);
+    let args = ["new", "patch", "--session", "s", "--base", "release/v1"];
+    let made = fixture.cw(&fixture.hub, &args);
+    assert_success(&made);
+    let workspace = PathBuf::from(stdout(&made).trim());
+    assert!(workspace.join("release.txt").exists());
+    assert_eq!(fixture.status(&workspace)["base"], "release/v1");
+    assert_success(&fixture.cw(&fixture.hub, &args));
+    assert_eq!(fixture.new_workspace("patch"), workspace);
+
+    let refused = fixture.cw(
+        &fixture.hub,
+        &["new", "another", "--session", "s", "--base", "master"],
+    );
+    assert_code(&refused, 2);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("release/v1") && message.contains("master"));
+    commit_file(&fixture, &workspace, "patch.txt", "fixed", "patch");
+    assert_success(&fixture.cw(&workspace, &["land"]));
+    assert_eq!(fixture.origin_subjects(), ["start"]);
+    assert_eq!(
+        fixture.git(&fixture.origin, &["log", "-1", "--format=%s", "release/v1"]),
+        "patch"
+    );
+}
+
+#[test]
 fn landing_rebases_onto_origin_and_keeps_history_linear() {
     let fixture = Fixture::new("");
     let first = fixture.new_workspace("first");

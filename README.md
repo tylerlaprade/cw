@@ -34,10 +34,15 @@ finishes any setup a cut-off run left undone. `cw restore <folder>` makes a
 removed workspace again from the folder path alone, for a tool that only knows
 a dead session's working folder.
 
+`cw new patch --base release/v1` starts the workspace at `origin/release/v1`
+and saves `release/v1` as its base for sync and land. This overrides
+`[workspace] base_branch` for that workspace alone. When reusing a workspace,
+omit `--base` to keep its saved base. Naming a different base fails.
+
 ## Commands
 
 ```
-cw new <name> [--session <id>] [--json]
+cw new <name> [--session <id>] [--base <branch>] [--json]
                                 make the workspace for a session, or reuse it; print its folder
 cw restore <folder> [--json]    make a removed workspace again from its old folder
 cw land [-m msg | -F file] [<path>...]

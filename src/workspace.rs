@@ -371,7 +371,8 @@ struct Identity {
 
 const MAX_SUFFIX: u32 = 99;
 
-pub fn new(repo: &Repo, config: &Config, name: &str, session: Option<&str>) -> Result<Made> {
+pub fn new(repo: &Repo, name: &str, session: Option<&str>, base: Option<String>) -> Result<Made> {
+    let mut config = Config::load_hub(repo)?;
     let slug = slugify(name);
     if slug.is_empty() {
         bail!("{name:?} has no letters or digits to name a workspace with");
@@ -383,6 +384,22 @@ pub fn new(repo: &Repo, config: &Config, name: &str, session: Option<&str>) -> R
         Some(id) => workspace.meta.session.as_deref() == Some(id),
         None => workspace.meta.slug == slug,
     });
+    if let Some(base) = base {
+        if let Some(position) = owned {
+            let workspace = &live[position];
+            if workspace.meta.base != base {
+                bail!(
+                    "{} already uses origin/{} as its base; cannot reuse it with --base {base}",
+                    workspace.folder.display(),
+                    workspace.meta.base
+                );
+            }
+        }
+        if repo.hub_git(&["check-ref-format", "--branch", &base])? != base {
+            bail!("--base needs a literal branch name on origin");
+        }
+        config.workspace.base_branch = Some(base);
+    }
     let recorded = index::find(&repo.hub, |entry| match session {
         Some(id) => entry.session.as_deref() == Some(id),
         None => entry.slug() == slug,
@@ -395,9 +412,9 @@ pub fn new(repo: &Repo, config: &Config, name: &str, session: Option<&str>) -> R
             name: entry.name,
             session: entry.session,
         };
-        (make(repo, config, &folder, identity)?, true)
+        (make(repo, &config, &folder, identity)?, true)
     } else {
-        let layout = Layout::new(repo, config)?;
+        let layout = Layout::new(repo, &config)?;
         let (folder, identity) = match session {
             Some(id) => free_identity(repo, &layout, name, &slug, id)?,
             None => (
@@ -409,9 +426,9 @@ pub fn new(repo: &Repo, config: &Config, name: &str, session: Option<&str>) -> R
                 },
             ),
         };
-        (make(repo, config, &folder, identity)?, true)
+        (make(repo, &config, &folder, identity)?, true)
     };
-    finish(repo, config, &workspace)?;
+    finish(repo, &config, &workspace)?;
     Ok(Made::of(&workspace, created))
 }
 
