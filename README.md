@@ -86,12 +86,20 @@ the gate again before it pushes, still holding the lock, so no other land
 here can push in between. Only a push made without cw can beat it then, and
 it repeats for each one until its push goes through. A failed gate, a
 conflict or a failed push lets the lock go, as does a killed land, since the
-kernel drops the lock with its process.
+kernel drops the lock with its process. If `origin/<base>` went backward or
+its history diverged from `CW_LAND_BASE`, `cw land` exits with status 1
+even if the gate passed.
 
 That second run sets `CW_LAND_PASSED` to the commit whose tree just passed,
 so a gate can check only what others landed since then: the two lands then
 get the checks they would have had landing in the other order. A gate that
 ignores it checks the whole land again.
+
+A gate that finds its base stale can exit with status 75. Under the land
+lock, cw fetches again and retries only if `origin/<base>` has advanced
+to a descendant of `CW_LAND_BASE`. It rebases and runs the gate again
+without `CW_LAND_PASSED`. If the base stayed put, went backward or diverged,
+`cw land` exits with status 1. Any other nonzero gate status fails immediately.
 
 A conflict stops the rebase where git left it: resolve the files, `git add`
 them, and run `cw land` again. A failed land is recorded, and

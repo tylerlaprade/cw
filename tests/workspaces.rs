@@ -284,6 +284,71 @@ fn a_failed_gate_keeps_the_commit_and_records_why() {
 }
 
 #[test]
+fn a_stale_gate_retries_on_each_new_base_without_claiming_a_pass() {
+    let fixture = Fixture::new("[land]\ngate = \"sh ../gate.sh\"\n");
+    let workspace = fixture.new_workspace("stale");
+    std::fs::write(
+        workspace.with_file_name("gate.sh"),
+        r#"set -e
+test -z "${CW_LAND_PASSED+x}"
+test "$(git rev-parse HEAD^)" = "$CW_LAND_BASE"
+case "$(git log -1 --format=%s "$CW_LAND_BASE")" in
+    start) next=first ;;
+    first) next=second ;;
+    second) git rev-parse HEAD > ../passed; exit 0 ;;
+    *) exit 1 ;;
+esac
+cd ../Hub
+git commit -qm "$next" --allow-empty
+git push -q origin HEAD:master
+exit 75
+"#,
+    )
+    .unwrap();
+    commit_file(&fixture, &workspace, "a.txt", "a", "add a");
+    assert_success(&fixture.cw(&workspace, &["land"]));
+    assert_eq!(
+        fixture.origin_subjects(),
+        ["add a", "second", "first", "start"]
+    );
+    assert_eq!(
+        fixture.git(&fixture.origin, &["rev-parse", "master"]),
+        std::fs::read_to_string(workspace.with_file_name("passed"))
+            .unwrap()
+            .trim()
+    );
+    assert!(fixture.status(&workspace)["land_error"].is_null());
+}
+
+#[test]
+fn a_stale_gate_fails_if_origin_stayed_put_or_went_backwards() {
+    for rewind in [false, true] {
+        let fixture = Fixture::new("[land]\ngate = \"sh ../gate.sh\"\n");
+        fixture.push_from_elsewhere("b.txt", "b", "add b");
+        let workspace = fixture.new_workspace("stale");
+        let change = if rewind {
+            "git --git-dir=../../origin.git update-ref refs/heads/master HEAD^"
+        } else {
+            ""
+        };
+        std::fs::write(
+            workspace.with_file_name("gate.sh"),
+            format!("set -e\ntest ! -e ../ran || exit 0\ntouch ../ran\n{change}\nexit 75\n"),
+        )
+        .unwrap();
+        commit_file(&fixture, &workspace, "a.txt", "a", "add a");
+        let output = fixture.cw(&workspace, &["land"]);
+        assert_code(&output, 1);
+        assert!(stdout(&output).contains("did not advance"));
+        assert_eq!(fixture.status(&workspace)["land_error"]["step"], "gate");
+        assert_eq!(
+            fixture.origin_subjects()[0],
+            if rewind { "start" } else { "add b" }
+        );
+    }
+}
+
+#[test]
 fn a_gate_that_moves_head_cannot_land_the_new_commit() {
     let fixture = Fixture::new("[land]\ngate = \"git commit -qm unchecked --allow-empty\"\n");
     let workspace = fixture.new_workspace("moving");
