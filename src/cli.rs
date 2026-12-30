@@ -55,6 +55,12 @@ enum Command {
         all: bool,
         #[arg(long)]
         json: bool,
+        #[arg(
+            long,
+            requires = "json",
+            help = "Omit dirty, untracked and behind from the JSON workspace list"
+        )]
+        landing: bool,
     },
     /// Bring the tree up to the base branch on origin without touching uncommitted edits.
     Sync,
@@ -131,11 +137,11 @@ pub fn run(cli: Cli) -> Result<Outcome> {
             }
             Ok(Outcome::Done)
         }
-        Command::List { all, json } => {
+        Command::List { all, json, landing } => {
             let reports = if all {
-                status::every_indexed()?
+                status::every_indexed(landing)?
             } else {
-                status::of_repo(&Repo::discover(&start)?)?
+                status::of_repo(&Repo::discover(&start)?, landing)?
             };
             if json {
                 println!("{}", serde_json::to_string(&reports)?);

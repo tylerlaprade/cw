@@ -52,6 +52,8 @@ cw hold <reason>                record why the current commits are waiting to la
 cw unhold                       release a hold without landing
 cw status [--json]              this workspace's unlanded commits, uncommitted edits, hold, last failed land
 cw list [--all] [--json]        this repository's workspaces, or every workspace cw made on this machine
+cw list [--all] --json --landing
+                                omit dirty, untracked and behind when checking what remains to land
 cw remove [<name>...] [--dry-run]
                                 remove workspaces whose work has all landed and that nobody is in
 cw cleanup [--dry-run]          remove every workspace remove would remove

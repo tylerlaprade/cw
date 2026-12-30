@@ -122,6 +122,21 @@ impl Fixture {
         self.git(&elsewhere, &["push", "--quiet", "origin", "HEAD:master"]);
     }
 
+    fn check_landing_view(&self) {
+        let full = self.cw(&self.home, &["list", "--all", "--json"]);
+        assert_success(&full);
+        let mut expected: Vec<Value> = serde_json::from_slice(&full.stdout).unwrap();
+        for row in &mut expected {
+            for field in ["dirty", "untracked", "behind"] {
+                assert!(row.as_object_mut().unwrap().remove(field).is_some());
+            }
+        }
+        let landing = self.cw(&self.home, &["list", "--all", "--json", "--landing"]);
+        assert_success(&landing);
+        let actual: Vec<Value> = serde_json::from_slice(&landing.stdout).unwrap();
+        assert_eq!(actual, expected);
+    }
+
     fn status(&self, dir: &Path) -> Value {
         let output = self.cw(dir, &["status", "--json"]);
         assert_success(&output);
@@ -383,6 +398,7 @@ fn a_failed_gate_keeps_the_commit_and_records_why() {
     let status = fixture.status(&workspace);
     assert_eq!(status["unlanded"][0]["subject"], "add a");
     assert_eq!(status["land_error"]["step"], "gate");
+    fixture.check_landing_view();
 }
 
 #[test]
@@ -920,6 +936,7 @@ fn finish_series_rebase(fixture: &Fixture, workspace: &Path) {
 fn clean_sync_conflict_keeps_the_workspace_whole_series_and_hold_after_plain_continue() {
     let fixture = Fixture::new("");
     let (workspace, original) = conflicted_held_series(&fixture);
+    fixture.check_landing_view();
     let report = fixture.status(&workspace);
     assert_eq!(report["land_hold"], "wait for the demo");
     assert_eq!(
@@ -947,6 +964,7 @@ fn clean_sync_conflict_keeps_the_workspace_whole_series_and_hold_after_plain_con
         &["commit", "--allow-empty", "-m", "new unheld work"],
     );
     assert_eq!(fixture.status(&workspace)["land_hold"], "wait for the demo");
+    fixture.check_landing_view();
 }
 
 #[test]
@@ -1504,6 +1522,43 @@ fn configured_root_moves_only_new_workspaces_and_cleanup_handles_both_paths() {
 }
 
 #[test]
+fn landing_view_skips_edits_and_distance_and_stops_at_the_first_matching_patch() {
+    let fixture = Fixture::new("");
+    let first = fixture.new_workspace("first");
+    let second = fixture.new_workspace("second");
+    commit_file(&fixture, &first, "a", "one", "first");
+    commit_file(&fixture, &first, "b", "two", "second");
+    assert_success(&fixture.cw(&first, &["hold", "testing"]));
+    std::fs::write(second.join("untracked"), "work").unwrap();
+    std::fs::write(second.join("shared.txt"), "changed").unwrap();
+    fixture.check_landing_view();
+    assert_code(&fixture.cw(&fixture.hub, &["list", "--landing"]), 2);
+
+    let trace = fixture.home.join("trace");
+    let mut list = Command::new(env!("CARGO_BIN_EXE_cw"));
+    fixture.env(&mut list);
+    let output = list
+        .args(["list", "--all", "--json", "--landing"])
+        .current_dir(&fixture.home)
+        .env("GIT_TRACE2_EVENT", &trace)
+        .output()
+        .unwrap();
+    assert_success(&output);
+    let calls: Vec<Value> = std::fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|row| row["event"] == "start")
+        .map(|row| row["argv"].clone())
+        .collect();
+    let count = |name: &str| calls.iter().filter(|args| args[1] == name).count();
+    assert_eq!(count("status"), 0);
+    assert_eq!(count("rev-list"), 0);
+    assert_eq!(count("patch-id"), 1);
+    assert_eq!(count("rev-parse"), 2);
+}
+
+#[test]
 fn list_all_covers_every_hub_cw_has_seen() {
     let fixture = Fixture::new("");
     let workspace = fixture.new_workspace("listed");
@@ -1536,6 +1591,7 @@ fn a_missing_base_keeps_the_workspace_and_does_not_hide_its_neighbors() {
     assert_eq!(listed.as_array().unwrap().len(), 2);
     let report = fixture.status(&work);
     assert_eq!(listed[0], report);
+    fixture.check_landing_view();
     assert_eq!(report["missing_base"], "origin/trial is gone");
     assert_eq!(report["land_hold"], "waiting");
     assert_eq!(report["unlanded"].as_array().unwrap().len(), 2);
@@ -1562,6 +1618,7 @@ fn a_missing_base_keeps_even_a_workspace_with_no_local_commits() {
         &["update-ref", "-d", "refs/remotes/origin/master"],
     );
     let report = fixture.status(&work);
+    fixture.check_landing_view();
     assert_eq!(
         report["unlanded"][0]["sha"],
         fixture.git(&work, &["rev-parse", "HEAD"])
@@ -1600,6 +1657,11 @@ fn list_all_skips_a_hub_whose_git_folder_was_emptied() {
     let output = fixture.cw(&other_hub, &["new", "kept"]);
     assert_success(&output);
     let kept_workspace = PathBuf::from(stdout(&output).trim());
+    fixture.git(
+        &other_hub,
+        &["update-ref", "-d", "refs/remotes/origin/master"],
+    );
+    fixture.check_landing_view();
     delete_files_keeping_directories(&fixture.hub.join(".git"));
 
     let output = fixture.cw(&fixture.home, &["list", "--all", "--json"]);
@@ -1769,6 +1831,7 @@ fn land_refuses_when_the_hold_matches_no_commit_and_names_what_it_recorded() {
         &workspace,
         &["commit", "--quiet", "-a", "--amend", "-m", "demo scaffold"],
     );
+    fixture.check_landing_view();
     let refused = fixture.cw(&workspace, &["land"]);
     assert_code(&refused, 1);
     let printed = stdout(&refused);
@@ -1791,6 +1854,7 @@ fn commits_added_on_top_of_held_ones_keep_them_held_and_land_refuses_naming_them
     assert_success(&fixture.cw(&workspace, &["hold", "wait for the demo"]));
     commit_file(&fixture, &workspace, "band.txt", "band\n", "band work");
     assert_eq!(fixture.status(&workspace)["land_hold"], "wait for the demo");
+    fixture.check_landing_view();
     let refused = fixture.cw(&workspace, &["land"]);
     assert_code(&refused, 1);
     let printed = stdout(&refused);
