@@ -88,6 +88,9 @@ cw also copies your untracked `.env` files into each workspace.
   run `cw land` with nothing after it.
 - To commit something that shouldn't land yet, use `git commit`, then
   `cw hold "waiting for review"`. It won't land until you run `cw unhold`.
+- `cw remove` never loses a commit made in the workspace. It doesn't protect
+  commits in a different repository's worktree kept in an ignored folder there,
+  unless they're on a branch.
 
 ## More
 
