@@ -14,14 +14,13 @@ It works with any agent, or none: everything is a command you can run yourself.
 
 ## Install
 
-You need [git](https://git-scm.com/downloads) 2.54 or later and
-[Rust](https://rustup.rs), on macOS or Linux.
+With [Homebrew](https://brew.sh), on macOS or Linux:
 
 ```sh
-cargo install --git https://github.com/tylerlaprade/cw
+brew install tylerlaprade/tap/cw
 ```
 
-`cw` on crates.io is a different program.
+This also installs Homebrew's git, because cw needs git 2.54 or later.
 
 ## Try it
 
