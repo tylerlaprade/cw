@@ -241,6 +241,58 @@ fn new_stores_the_requested_base_and_refuses_to_change_it_on_reuse() {
     );
 }
 
+fn patch_of_a_release(fixture: &Fixture) -> PathBuf {
+    commit_file(fixture, &fixture.hub, "release.txt", "v1", "release");
+    fixture.git(&fixture.hub, &["push", "origin", "HEAD:release/v1"]);
+    let made = fixture.cw(&fixture.hub, &["new", "patch", "--base", "release/v1"]);
+    assert_success(&made);
+    let workspace = PathBuf::from(stdout(&made).trim());
+    assert_success(&fixture.cw(&workspace, &["remove"]));
+    assert!(!workspace.exists());
+    workspace
+}
+
+#[test]
+fn a_removed_workspace_comes_back_on_the_base_it_was_given() {
+    let fixture = Fixture::new("");
+    let workspace = patch_of_a_release(&fixture);
+    for again in [
+        vec!["new", "patch"],
+        vec!["restore", workspace.to_str().unwrap()],
+    ] {
+        assert_success(&fixture.cw(&fixture.hub, &again));
+        assert!(workspace.join("release.txt").exists(), "{again:?}");
+        assert_eq!(fixture.status(&workspace)["base"], "release/v1");
+        assert_success(&fixture.cw(&workspace, &["remove"]));
+    }
+    assert_success(&fixture.cw(&fixture.hub, &["new", "patch", "--base", "master"]));
+    assert_eq!(fixture.status(&workspace)["base"], "master");
+    assert!(!workspace.join("release.txt").exists());
+}
+
+#[test]
+fn a_removed_workspace_never_moves_to_the_default_base_when_its_own_is_gone() {
+    let fixture = Fixture::new("");
+    let workspace = patch_of_a_release(&fixture);
+    fixture.git(&fixture.hub, &["push", "origin", "--delete", "release/v1"]);
+    let refused = fixture.cw(&fixture.hub, &["new", "patch"]);
+    assert_code(&refused, 2);
+    let message = String::from_utf8_lossy(&refused.stderr);
+    assert!(message.contains("origin/release/v1 is gone"), "{message}");
+    assert!(!workspace.exists());
+}
+
+#[test]
+fn a_workspace_on_the_default_base_follows_a_new_default() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("follows");
+    assert_success(&fixture.cw(&workspace, &["remove"]));
+    fixture.git(&fixture.hub, &["push", "origin", "HEAD:trunk"]);
+    fixture.git(&fixture.hub, &["remote", "set-head", "origin", "trunk"]);
+    assert_eq!(fixture.new_workspace("follows"), workspace);
+    assert_eq!(fixture.status(&workspace)["base"], "trunk");
+}
+
 #[test]
 fn landing_rebases_onto_origin_and_keeps_history_linear() {
     let fixture = Fixture::new("");

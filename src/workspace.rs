@@ -376,10 +376,21 @@ struct Identity {
     session: Option<String>,
 }
 
+impl Identity {
+    fn saved(entry: index::Entry) -> (Self, Option<String>) {
+        let identity = Self {
+            slug: entry.slug(),
+            name: entry.name,
+            session: entry.session,
+        };
+        (identity, entry.base)
+    }
+}
+
 const MAX_SUFFIX: u32 = 99;
 
 pub fn new(repo: &Repo, name: &str, session: Option<&str>, base: Option<String>) -> Result<Made> {
-    let mut config = Config::load_hub(repo)?;
+    let config = Config::load_hub(repo)?;
     let slug = slugify(name);
     if slug.is_empty() {
         bail!("{name:?} has no letters or digits to name a workspace with");
@@ -391,10 +402,10 @@ pub fn new(repo: &Repo, name: &str, session: Option<&str>, base: Option<String>)
         Some(id) => workspace.meta.session.as_deref() == Some(id),
         None => workspace.meta.slug == slug,
     });
-    if let Some(base) = base {
+    if let Some(base) = &base {
         if let Some(position) = owned {
             let workspace = &live[position];
-            if workspace.meta.base != base {
+            if workspace.meta.base != *base {
                 bail!(
                     "{} already uses origin/{} as its base; cannot reuse it with --base {base}",
                     workspace.folder.display(),
@@ -402,10 +413,9 @@ pub fn new(repo: &Repo, name: &str, session: Option<&str>, base: Option<String>)
                 );
             }
         }
-        if repo.hub_git(&["check-ref-format", "--branch", &base])? != base {
+        if repo.hub_git(&["check-ref-format", "--branch", base])? != *base {
             bail!("--base needs a literal branch name on origin");
         }
-        config.workspace.base_branch = Some(base);
     }
     let recorded = index::find(&repo.hub, |entry| match session {
         Some(id) => entry.session.as_deref() == Some(id),
@@ -414,12 +424,9 @@ pub fn new(repo: &Repo, name: &str, session: Option<&str>, base: Option<String>)
     let (workspace, created) = if let Some(position) = owned {
         (live.swap_remove(position), false)
     } else if let Some((folder, entry)) = recorded {
-        let identity = Identity {
-            slug: entry.slug(),
-            name: entry.name,
-            session: entry.session,
-        };
-        (make(repo, &config, &folder, identity)?, true)
+        let (identity, saved) = Identity::saved(entry);
+        let base = base.or(saved);
+        (make(repo, &config, &folder, identity, base)?, true)
     } else {
         let layout = Layout::new(repo, &config)?;
         let (folder, identity) = match session {
@@ -433,7 +440,7 @@ pub fn new(repo: &Repo, name: &str, session: Option<&str>, base: Option<String>)
                 },
             ),
         };
-        (make(repo, &config, &folder, identity)?, true)
+        (make(repo, &config, &folder, identity, base)?, true)
     };
     finish(repo, &config, &workspace)?;
     Ok(Made::of(&workspace, created))
@@ -453,12 +460,8 @@ pub fn restore(folder: &Path) -> Result<Made> {
     let (workspace, created) = if let Some(workspace) = existing {
         (workspace, false)
     } else {
-        let identity = Identity {
-            slug: entry.slug(),
-            name: entry.name,
-            session: entry.session,
-        };
-        (make(&repo, &config, folder, identity)?, true)
+        let (identity, base) = Identity::saved(entry);
+        (make(&repo, &config, folder, identity, base)?, true)
     };
     finish(&repo, &config, &workspace)?;
     Ok(Made::of(&workspace, created))
@@ -500,13 +503,22 @@ fn free_identity(
     bail!("every workspace name from {name:?} to {name:?} {MAX_SUFFIX} is taken")
 }
 
-fn make(repo: &Repo, config: &Config, folder: &Path, identity: Identity) -> Result<Workspace> {
+fn make(
+    repo: &Repo,
+    config: &Config,
+    folder: &Path,
+    identity: Identity,
+    base: Option<String>,
+) -> Result<Workspace> {
     let Identity {
         name,
         slug,
         session,
     } = identity;
-    let base = config.base_branch(repo)?;
+    let base = match base {
+        Some(base) => base,
+        None => config.base_branch(repo)?,
+    };
     let unfinished = unfinished_git_dir(repo, folder);
     if unfinished.is_none() {
         if folder.exists() {
@@ -516,6 +528,9 @@ fn make(repo: &Repo, config: &Config, folder: &Path, identity: Identity) -> Resu
             eprintln!(
                 "cw: working from the last fetched origin/{base}, since fetching failed: {error:#}"
             );
+        }
+        if !has_commit(&repo.hub, &format!("refs/remotes/origin/{base}"))? {
+            bail!("origin/{base} is gone; name the branch to start from with cw new --base");
         }
         add_worktree(
             repo,
@@ -571,6 +586,7 @@ fn finish(repo: &Repo, config: &Config, workspace: &Workspace) -> Result<()> {
     exclude_injected_files(repo, config)?;
     inject_env_lines(workspace, config)?;
     allow_direnv(&workspace.folder);
+    let default_base = config.base_branch(repo).ok();
     index::record(
         &workspace.folder,
         index::Entry {
@@ -579,6 +595,8 @@ fn finish(repo: &Repo, config: &Config, workspace: &Workspace) -> Result<()> {
             slug: Some(workspace.meta.slug.clone()),
             number: workspace.meta.number,
             session: workspace.meta.session.clone(),
+            base: Some(workspace.meta.base.clone())
+                .filter(|base| default_base.as_ref() != Some(base)),
         },
     )
 }

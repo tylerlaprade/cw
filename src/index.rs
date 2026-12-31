@@ -14,6 +14,8 @@ pub struct Entry {
     pub number: u32,
     #[serde(default)]
     pub session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base: Option<String>,
 }
 
 impl Entry {

@@ -42,9 +42,9 @@ a dead session's working folder.
 `cw new patch --base release/v1` starts the workspace at `origin/release/v1`
 and saves `release/v1` as its base for sync and land. This overrides
 `[workspace] base_branch` for that workspace alone. When reusing a workspace,
-omit `--base` to keep its saved base. Naming a different base fails. `cw remove`
-forgets the saved base, so pass `--base` again if you make the workspace again
-afterward. `cw restore` always uses the default base.
+omit `--base` to keep its saved base. Naming a different base fails. If you
+make the workspace again after `cw remove`, with `cw new` or `cw restore`, it
+starts from that same base. `cw new` can name a new one then.
 
 ## Removing one
 
