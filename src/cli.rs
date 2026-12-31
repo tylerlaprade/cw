@@ -1,7 +1,7 @@
 use crate::config::Config;
 use crate::git::Repo;
-use crate::{land, removal, status, workspace};
-use anyhow::{Context, Result};
+use crate::{discard, land, removal, status, workspace};
+use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -61,6 +61,12 @@ enum Command {
             help = "Omit dirty, untracked and behind from the JSON workspace list"
         )]
         landing: bool,
+        #[arg(
+            long,
+            conflicts_with = "landing",
+            help = "Show the work cw remove --discard set aside, with its reason and date"
+        )]
+        discarded: bool,
     },
     /// Bring the tree up to the base branch on origin without touching uncommitted edits.
     Sync,
@@ -81,6 +87,19 @@ enum Command {
     /// Remove workspaces whose work has all landed and that nobody is in.
     Remove {
         names: Vec<String>,
+        #[arg(
+            long,
+            requires = "because",
+            help = "Remove one workspace whose commits will never land, saving them with the reason"
+        )]
+        discard: bool,
+        #[arg(
+            long,
+            value_name = "REASON",
+            requires = "discard",
+            help = "Why the work will never land"
+        )]
+        because: Option<String>,
         #[arg(long)]
         dry_run: bool,
     },
@@ -137,18 +156,21 @@ pub fn run(cli: Cli) -> Result<Outcome> {
             }
             Ok(Outcome::Done)
         }
-        Command::List { all, json, landing } => {
-            let reports = if all {
-                status::every_indexed(landing)?
+        Command::List {
+            all,
+            json,
+            landing,
+            discarded,
+        } => {
+            let repos = if all {
+                status::repos_seen()?
             } else {
-                status::of_repo(&Repo::discover(&start)?, landing)?
+                vec![Repo::discover(&start)?]
             };
-            if json {
-                println!("{}", serde_json::to_string(&reports)?);
+            if discarded {
+                list_discarded(&repos, json)?;
             } else {
-                for report in &reports {
-                    print!("{}", report.describe());
-                }
+                list_workspaces(&repos, json, landing)?;
             }
             Ok(Outcome::Done)
         }
@@ -189,17 +211,28 @@ pub fn run(cli: Cli) -> Result<Outcome> {
             workspace.release_land_hold()?;
             Ok(Outcome::Done)
         }
-        Command::Remove { names, dry_run } => {
+        Command::Remove {
+            names,
+            discard: _,
+            because,
+            dry_run,
+        } => {
+            let because = because.as_deref().map(discard::reason).transpose()?;
+            ensure!(
+                because.is_none() || names.len() == 1,
+                "cw remove --discard needs the name of one workspace"
+            );
             let repo = Repo::discover(&start)?;
             let _turn = workspace::lock(&repo)?;
             let targets = workspace::targets(&repo, &names)?;
-            removal::remove(&repo, &Config::load(&repo)?, &targets, dry_run)
+            let config = Config::load(&repo)?;
+            removal::remove(&repo, &config, &targets, because.as_deref(), dry_run)
         }
         Command::Cleanup { dry_run } => {
             let repo = Repo::discover(&start)?;
             let _turn = workspace::lock(&repo)?;
             let targets = workspace::all(&repo)?;
-            removal::remove(&repo, &Config::load(&repo)?, &targets, dry_run)?;
+            removal::remove(&repo, &Config::load(&repo)?, &targets, None, dry_run)?;
             if !dry_run {
                 removal::sweep_removed(&repo)?;
             }
@@ -212,6 +245,43 @@ pub fn run(cli: Cli) -> Result<Outcome> {
             Ok(Outcome::Done)
         }
     }
+}
+
+fn list_workspaces(repos: &[Repo], json: bool, landing: bool) -> Result<()> {
+    let mut reports = Vec::new();
+    for repo in repos {
+        reports.extend(status::of_repo(repo, landing)?);
+    }
+    if json {
+        println!("{}", serde_json::to_string(&reports)?);
+        return Ok(());
+    }
+    for report in &reports {
+        print!("{}", report.describe());
+    }
+    let mut set_aside = 0;
+    for repo in repos {
+        set_aside += discard::count(repo)?;
+    }
+    if set_aside > 0 {
+        println!("{set_aside} discarded; cw list --discarded shows why and what was in them");
+    }
+    Ok(())
+}
+
+fn list_discarded(repos: &[Repo], json: bool) -> Result<()> {
+    let mut found = Vec::new();
+    for repo in repos {
+        found.extend(discard::of_repo(repo)?);
+    }
+    if json {
+        println!("{}", serde_json::to_string(&found)?);
+        return Ok(());
+    }
+    for discarded in &found {
+        print!("{}", discarded.describe());
+    }
+    Ok(())
 }
 
 fn print_made(made: &workspace::Made, json: bool) -> Result<()> {

@@ -67,6 +67,16 @@ It keeps the whole workspace, and says why, when there are:
 - a merge, rebase or cherry-pick in progress, or a `git worktree lock`
 - programs running inside it
 
+To remove a workspace whose commits will never land, such as a finished trial,
+run `cw remove --discard <name> --because "<reason>"`. It saves the commits as
+above, prints them, and records the reason. It works even when the base branch
+has been deleted. `cw list --discarded` shows everything you discarded, with the
+reason, the date and each commit. The rest of the list above still keeps the
+workspace, and here any program running inside it counts, even the agent that
+asked, so a session can't discard the workspace it's working in. cw can't see a
+session whose programs all run somewhere else. Each entry
+ends with the ref it's recorded in, which `git update-ref -d <ref>` drops.
+
 If any of that starts while `cw remove` is running, it puts the workspace back.
 If `cw remove` itself is killed, the next `cw new`, `cw restore`, `cw remove` or
 `cw cleanup` in the project does.

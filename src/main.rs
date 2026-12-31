@@ -1,6 +1,7 @@
 mod archive;
 mod cli;
 mod config;
+mod discard;
 mod edits;
 mod git;
 mod index;

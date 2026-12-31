@@ -2196,6 +2196,244 @@ fn a_missing_base_keeps_the_workspace_and_does_not_hide_its_neighbors() {
 }
 
 #[test]
+fn work_whose_base_was_deleted_can_be_held_and_released() {
+    let fixture = Fixture::new("");
+    fixture.git(&fixture.hub, &["push", "origin", "HEAD:trial"]);
+    let made = fixture.cw(&fixture.hub, &["new", "work", "--base", "trial"]);
+    assert_success(&made);
+    let work = PathBuf::from(stdout(&made).trim());
+    commit_file(&fixture, &work, "a", "one", "first");
+    fixture.git(&fixture.hub, &["push", "origin", "--delete", "trial"]);
+
+    assert_success(&fixture.cw(&work, &["hold", "a finished trial"]));
+    assert_eq!(fixture.status(&work)["land_hold"], "a finished trial");
+    fixture.check_landing_view();
+    let land = fixture.cw(&work, &["land"]);
+    assert!(!land.status.success());
+    let refusal = stdout(&land) + &String::from_utf8_lossy(&land.stderr);
+    assert!(refusal.contains("held for: a finished trial"), "{refusal}");
+
+    let remove = fixture.cw(&fixture.hub, &["remove", "work"]);
+    assert_code(&remove, 3);
+    assert!(work.is_dir());
+
+    assert_success(&fixture.cw(&work, &["unhold"]));
+    assert!(fixture.status(&work)["land_hold"].is_null());
+    let land = fixture.cw(&work, &["land"]);
+    assert!(!land.status.success());
+    let refusal = stdout(&land) + &String::from_utf8_lossy(&land.stderr);
+    assert!(refusal.contains("origin/trial"), "{refusal}");
+}
+
+#[test]
+fn discarded_work_is_saved_with_its_reason_and_can_be_found() {
+    let fixture = Fixture::new("");
+    let trial = fixture.new_workspace("Old trial");
+    commit_file(&fixture, &trial, "a", "one", "first");
+    commit_file(&fixture, &trial, "b", "two", "second");
+    let tip = fixture.git(&trial, &["rev-parse", "HEAD"]);
+    let discard = ["remove", "--discard", "Old trial", "--because"];
+    let because = |reason| [&discard[..], &[reason]].concat();
+
+    assert_code(&fixture.cw(&fixture.hub, &discard[..3]), 2);
+    assert_code(&fixture.cw(&fixture.hub, &because(" ")), 2);
+    let nameless = ["remove", "--discard", "--because", "over"];
+    assert_code(&fixture.cw(&trial, &nameless), 2);
+    let neighbor = fixture.new_workspace("neighbor");
+    let both = [&because("over")[..], &["neighbor"]].concat();
+    assert_code(&fixture.cw(&fixture.hub, &both), 2);
+
+    std::fs::write(trial.join("a"), "edited").unwrap();
+    assert_code(&fixture.cw(&fixture.hub, &because("over")), 3);
+    std::fs::write(trial.join("a"), "one").unwrap();
+    let from_inside = fixture.cw(&trial, &because("over"));
+    assert_code(&from_inside, 3);
+    assert!(stdout(&from_inside).contains("in use by"));
+    let rehearsal = [&because("over")[..], &["--dry-run"]].concat();
+    let rehearsed = fixture.cw(&fixture.hub, &rehearsal);
+    assert_success(&rehearsed);
+    assert!(stdout(&rehearsed).contains("second"));
+    assert!(trial.is_dir() && neighbor.is_dir());
+    let listed = fixture.cw(&fixture.hub, &["list", "--discarded", "--json"]);
+    assert_eq!(stdout(&listed).trim(), "[]");
+
+    let gone = fixture.cw(&fixture.hub, &because("the trial\n\nis over"));
+    assert_success(&gone);
+    assert!(stdout(&gone).contains("first") && stdout(&gone).contains("second"));
+    assert!(!trial.exists());
+    assert_eq!(fixture.saved("old-trial"), ["second"]);
+    fixture.git(&fixture.hub, &["cat-file", "-e", &tip]);
+
+    let listed = fixture.cw(&fixture.home, &["list", "--all", "--discarded", "--json"]);
+    assert_success(&listed);
+    let found: Value = serde_json::from_str(&stdout(&listed)).unwrap();
+    assert_eq!(found.as_array().unwrap().len(), 1);
+    assert_eq!(found[0]["workspace"], "old-trial");
+    assert_eq!(found[0]["reason"], "the trial is over");
+    assert_eq!(found[0]["commits"][0]["sha"], tip.as_str());
+    assert_eq!(found[0]["commits"][1]["subject"], "first");
+    let text = fixture.cw(&fixture.hub, &["list", "--discarded"]);
+    assert!(stdout(&text).contains("the trial is over"));
+    assert!(stdout(&fixture.cw(&fixture.hub, &["list"])).contains("1 discarded"));
+    let workspaces = fixture.cw(&fixture.hub, &["list", "--json"]);
+    let workspaces: Value = serde_json::from_str(&stdout(&workspaces)).unwrap();
+    assert_eq!(workspaces.as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn a_discard_killed_partway_leaves_no_record() {
+    let fixture = Fixture::new("");
+    let trial = fixture.new_workspace("trial");
+    commit_file(&fixture, &trial, "a", "one", "first");
+    let gone = ["remove", "--discard", "trial", "--because", "over"];
+    let killed = fixture.cw_with_git(
+        &fixture.hub,
+        &gone,
+        "worktree remove",
+        "kill -9 $PPID; exit",
+    );
+    assert_eq!(killed.status.code(), None);
+    let discarded = || stdout(&fixture.cw(&fixture.hub, &["list", "--discarded"]));
+    assert!(discarded().contains("over"));
+
+    fixture.new_workspace("trial");
+    assert_eq!(discarded(), "");
+    assert_eq!(fixture.git(&trial, &["log", "-1", "--format=%s"]), "first");
+}
+
+#[test]
+fn discarding_the_same_name_again_keeps_the_earlier_record() {
+    let fixture = Fixture::new("");
+    for reason in ["over", "over again"] {
+        fixture.new_workspace("trial");
+        let gone = ["remove", "--discard", "trial", "--because", reason];
+        assert_success(&fixture.cw(&fixture.hub, &gone));
+    }
+    let trial = fixture.new_workspace("trial");
+    let last = ["remove", "--discard", "trial", "--because", "cut off"];
+    let killed = fixture.cw_with_git(
+        &fixture.hub,
+        &last,
+        "worktree remove",
+        "kill -9 $PPID; exit",
+    );
+    assert_eq!(killed.status.code(), None);
+    fixture.new_workspace("trial");
+    assert!(trial.is_dir());
+
+    let listed = fixture.cw(&fixture.hub, &["list", "--discarded", "--json"]);
+    let found: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    let mut reasons: Vec<&str> = found
+        .iter()
+        .map(|record| record["reason"].as_str().unwrap())
+        .collect();
+    reasons.sort_unstable();
+    assert_eq!(reasons, ["over", "over again"]);
+}
+
+#[test]
+fn a_discard_records_commits_with_odd_or_empty_subjects() {
+    let fixture = Fixture::new("");
+    let odd = fixture.new_workspace("odd");
+    commit_file(&fixture, &odd, "a", "one", "a\u{1e}b\u{1f}c");
+    let empty = fixture.new_workspace("empty");
+    let nameless = [
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "--allow-empty-message",
+        "-m",
+        "",
+    ];
+    fixture.git(&empty, &nameless);
+    let tip = fixture.git(&empty, &["rev-parse", "HEAD"]);
+    for name in ["odd", "empty"] {
+        let gone = ["remove", "--discard", name, "--because", name];
+        assert_success(&fixture.cw(&fixture.hub, &gone));
+    }
+    let listed = fixture.cw(&fixture.hub, &["list", "--discarded", "--json"]);
+    assert_success(&listed);
+    let found: Vec<Value> = serde_json::from_slice(&listed.stdout).unwrap();
+    let commit = |name: &str| {
+        let record = found.iter().find(|record| record["reason"] == name);
+        record.unwrap()["commits"][0].clone()
+    };
+    assert_eq!(commit("odd")["subject"], "a\u{1e}b\u{1f}c");
+    assert_eq!(commit("empty")["subject"], "");
+    assert_eq!(commit("empty")["sha"], tip.as_str());
+}
+
+#[test]
+fn a_trial_whose_base_was_deleted_can_be_discarded() {
+    let fixture = Fixture::new("");
+    fixture.git(&fixture.hub, &["push", "origin", "HEAD:trial"]);
+    let made = fixture.cw(&fixture.hub, &["new", "work", "--base", "trial"]);
+    assert_success(&made);
+    let work = PathBuf::from(stdout(&made).trim());
+    commit_file(&fixture, &work, "a", "one", "first");
+    fixture.git(&fixture.hub, &["push", "origin", "--delete", "trial"]);
+
+    let gone = ["remove", "--discard", "work", "--because", "over"];
+    assert_success(&fixture.cw(&fixture.hub, &gone));
+    assert!(!work.exists());
+    assert_eq!(fixture.saved("work"), ["first"]);
+}
+
+#[test]
+fn a_discard_keeps_new_edits_and_saves_new_commits() {
+    let fixture = Fixture::new("");
+    let trial = fixture.new_workspace("trial");
+    commit_file(&fixture, &trial, "a", "one", "first");
+    let gone = ["remove", "--discard", "trial", "--because", "over"];
+    let moved = fixture.hub.with_file_name(".Hub-trial.cw-removing");
+    let edit = format!("echo late >> '{}/a'", moved.display());
+    let during = "ls-files --others";
+    assert_code(&fixture.cw_with_git(&fixture.hub, &gone, during, &edit), 3);
+    assert!(trial.is_dir());
+    let listed = fixture.cw(&fixture.hub, &["list", "--discarded", "--json"]);
+    assert_eq!(stdout(&listed).trim(), "[]");
+
+    std::fs::write(trial.join("a"), "one").unwrap();
+    std::fs::remove_file(fixture.home.join("shim-ran")).unwrap();
+    let commit = format!(
+        "git -C '{0}' update-ref refs/heads/cw/trial \"$(git -C '{0}' commit-tree -m late -p cw/trial 'cw/trial^{{tree}}')\"",
+        fixture.hub.display()
+    );
+    assert_success(&fixture.cw_with_git(&fixture.hub, &gone, during, &commit));
+    assert!(!trial.exists());
+    assert!(fixture.saved("trial").contains(&"late".to_string()));
+}
+
+#[test]
+fn signed_commits_are_not_mistaken_for_more_commits() {
+    let fixture = Fixture::new("");
+    let work = fixture.new_workspace("signed");
+    let key = fixture.home.join("signing-key");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let key = key.to_string_lossy();
+    for (name, value) in [
+        ("log.showSignature", "true"),
+        ("gpg.format", "ssh"),
+        ("user.signingKey", &*key),
+        ("commit.gpgSign", "true"),
+    ] {
+        fixture.git(&fixture.hub, &["config", name, value]);
+    }
+    commit_file(&fixture, &work, "a", "one", "first");
+    let head = fixture.git(&work, &["rev-parse", "HEAD"]);
+    assert_success(&fixture.cw(&work, &["hold", "waiting"]));
+    let report = fixture.status(&work);
+    assert_eq!(report["unlanded"].as_array().unwrap().len(), 1);
+    assert_eq!(report["unlanded"][0]["sha"], head.as_str());
+    assert_eq!(report["land_hold"], "waiting");
+}
+
+#[test]
 fn a_missing_base_keeps_even_a_workspace_with_no_local_commits() {
     let fixture = Fixture::new("");
     let work = fixture.new_workspace("work");

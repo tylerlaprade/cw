@@ -104,21 +104,9 @@ impl Report {
 
     fn of(hub: &Path, workspace: &Workspace, view: &mut View) -> Result<Self> {
         let folder = &workspace.folder;
-        let format = "--format=%H%x1f%s";
         let base = view.base(workspace)?;
-        let log = if let Some(base) = &base {
-            run_in(folder, &["log", format, &format!("{base}..HEAD")])?
-        } else {
-            let mut log = run_in(
-                folder,
-                &["log", format, "HEAD", "--not", "--remotes=origin"],
-            )?;
-            if log.is_empty() {
-                log = run_in(folder, &["log", format, "-1", "HEAD"])?;
-            }
-            log
-        };
-        let unlanded: Vec<CommitLine> = log
+        let unlanded: Vec<CommitLine> = workspace
+            .unlanded_log(base.as_deref(), "--format=%H%x1f%s", &["HEAD"])?
             .lines()
             .filter_map(|line| line.split_once('\u{1f}'))
             .map(|(sha, subject)| CommitLine {
@@ -250,15 +238,15 @@ pub fn of_repo(repo: &Repo, landing: bool) -> Result<Vec<Report>> {
         .collect()
 }
 
-pub fn every_indexed(landing: bool) -> Result<Vec<Report>> {
+pub fn repos_seen() -> Result<Vec<Repo>> {
     let hubs: BTreeSet<PathBuf> = index::all()?.into_values().map(|entry| entry.hub).collect();
-    let mut reports = Vec::new();
+    let mut repos = Vec::new();
     for hub in hubs.iter().filter(|hub| hub.is_dir()) {
         match Repo::discover(hub) {
-            Ok(repo) => reports.extend(of_repo(&repo, landing)?),
+            Ok(repo) => repos.push(repo),
             Err(error) if error.is::<NotAGitCheckout>() => {}
             Err(error) => return Err(error),
         }
     }
-    Ok(reports)
+    Ok(repos)
 }

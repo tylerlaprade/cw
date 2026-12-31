@@ -6,7 +6,11 @@ use std::collections::BTreeSet;
 const SAVED: &str = "refs/cw/removed";
 const LISTED: usize = 10;
 
-pub fn save_commits(repo: &Repo, workspace: &Workspace, base: &str) -> Result<Option<String>> {
+pub fn save_commits(
+    repo: &Repo,
+    workspace: &Workspace,
+    base: Option<&str>,
+) -> Result<Option<String>> {
     let mut seen = BTreeSet::new();
     let mut add = |listed: String| seen.extend(listed.lines().map(str::to_string));
     add(workspace.git(&["rev-parse", "HEAD"])?);
@@ -26,7 +30,8 @@ pub fn save_commits(repo: &Repo, workspace: &Workspace, base: &str) -> Result<Op
     }
 
     let mut asked: Vec<String> = seen.into_iter().collect();
-    asked.push(format!("^{base}\n"));
+    asked.extend(base.map(|base| format!("^{base}")));
+    asked.push(String::new());
     let family = feed(
         &repo.hub,
         &["rev-list", "--children", "--stdin"],

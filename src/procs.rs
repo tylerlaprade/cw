@@ -41,21 +41,29 @@ impl CwdTable {
     }
 
     pub fn occupants(&self, folder: &Path) -> Vec<Occupant> {
+        let mut inside = self.everyone_in(folder);
+        let session = |pid: &&u32| {
+            !self.is_terminal(**pid) && inside.iter().any(|occupant| occupant.pid == **pid)
+        };
+        let own = self.own_processes(self.ancestors.iter().rev().find(session));
+        inside.retain(|occupant| !own.contains(&occupant.pid));
+        inside
+    }
+
+    pub fn everyone_in(&self, folder: &Path) -> Vec<Occupant> {
         let folder = folder
             .canonicalize()
             .unwrap_or_else(|_| folder.to_path_buf());
-        let inside = |pid: &u32| {
-            self.processes
-                .get(pid)
-                .and_then(|process| process.cwd.as_ref())
+        let inside = |process: &Process| {
+            process
+                .cwd
+                .as_ref()
                 .is_some_and(|cwd| cwd.starts_with(&folder))
         };
-        let session = |pid: &&u32| inside(pid) && !self.is_terminal(**pid);
-        let own = self.own_processes(self.ancestors.iter().rev().find(session));
         let mut occupants: Vec<Occupant> = self
             .processes
             .iter()
-            .filter(|(pid, _)| inside(pid) && !own.contains(pid) && !self.idle_terminal(**pid))
+            .filter(|(pid, process)| inside(process) && !self.idle_terminal(**pid))
             .map(|(pid, process)| Occupant {
                 pid: *pid,
                 command: process.command.clone(),

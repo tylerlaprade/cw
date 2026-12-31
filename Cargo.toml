@@ -1,6 +1,6 @@
 [package]
 name = "cw"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 description = "Git worktree workspaces for a fleet of coding agents: one per session, a warm build folder, and every commit landed at once."
 license = "MIT"

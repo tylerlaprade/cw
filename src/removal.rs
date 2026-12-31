@@ -3,7 +3,7 @@ use crate::config::Config;
 use crate::git::{Repo, operation_in_progress, resolve_commit};
 use crate::procs::CwdTable;
 use crate::workspace::{Workspace, hub_name, read_meta, registered};
-use crate::{archive, index, saved};
+use crate::{archive, discard, index, saved};
 use anyhow::{Context, Result, bail};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -27,6 +27,7 @@ pub fn remove(
     repo: &Repo,
     config: &Config,
     workspaces: &[Workspace],
+    discard: Option<&str>,
     dry_run: bool,
 ) -> Result<Outcome> {
     let mut outcome = Outcome::Done;
@@ -36,7 +37,7 @@ pub fn remove(
             println!("already removed {folder}");
             continue;
         }
-        let mut reason = reason_to_keep(repo, workspace)?;
+        let mut reason = reason_to_keep(repo, workspace, discard.is_some())?;
         if reason.is_none() {
             if dry_run {
                 println!("would remove {folder}");
@@ -44,9 +45,13 @@ pub fn remove(
                 if !keep.is_empty() {
                     println!("  and first archive {}", keep.join(", "));
                 }
+                if discard.is_some() {
+                    let commits = discard::commits(repo, workspace)?;
+                    print!("  and set aside:\n{}", discard::describe(&commits));
+                }
                 continue;
             }
-            reason = Removal::of(workspace)?.run(repo, config)?;
+            reason = Removal::of(workspace, discard)?.run(repo, config)?;
         }
         if let Some(reason) = reason {
             println!("kept {folder}: {reason}");
@@ -58,7 +63,7 @@ pub fn remove(
     Ok(outcome)
 }
 
-fn reason_to_keep(repo: &Repo, workspace: &Workspace) -> Result<Option<String>> {
+fn reason_to_keep(repo: &Repo, workspace: &Workspace, discarding: bool) -> Result<Option<String>> {
     let lock = workspace.git_dir.join("locked");
     if lock.exists() && !is_ours(&lock) {
         return Ok(Some("locked with git worktree lock".to_string()));
@@ -75,6 +80,26 @@ fn reason_to_keep(repo: &Repo, workspace: &Workspace) -> Result<Option<String>> 
     if let Some(reason) = workspace.checkout().reason_to_keep()? {
         return Ok(Some(reason));
     }
+    if !discarding && let Some(reason) = work_to_land(repo, workspace)? {
+        return Ok(Some(reason));
+    }
+    let processes = CwdTable::read()?;
+    let occupants = if discarding {
+        processes.everyone_in(&workspace.folder)
+    } else {
+        processes.occupants(&workspace.folder)
+    };
+    if !occupants.is_empty() {
+        let who: Vec<String> = occupants
+            .iter()
+            .map(|occupant| format!("{} (pid {})", occupant.command, occupant.pid))
+            .collect();
+        return Ok(Some(format!("in use by {}", who.join(", "))));
+    }
+    Ok(None)
+}
+
+fn work_to_land(repo: &Repo, workspace: &Workspace) -> Result<Option<String>> {
     let Some(base) = resolve_commit(&repo.hub, &format!("refs/remotes/{}", workspace.upstream()))?
     else {
         return Ok(Some(workspace.missing_base()));
@@ -91,14 +116,6 @@ fn reason_to_keep(repo: &Repo, workspace: &Workspace) -> Result<Option<String>> 
                 workspace.upstream()
             )));
         }
-    }
-    let occupants = CwdTable::read()?.occupants(&workspace.folder);
-    if !occupants.is_empty() {
-        let who: Vec<String> = occupants
-            .iter()
-            .map(|occupant| format!("{} (pid {})", occupant.command, occupant.pid))
-            .collect();
-        return Ok(Some(format!("in use by {}", who.join(", "))));
     }
     Ok(None)
 }
@@ -127,11 +144,13 @@ fn git_dirs(repo: &Repo) -> Result<Vec<PathBuf>> {
 struct Removal {
     folder: PathBuf,
     moved: Workspace,
+    discard: Option<String>,
 }
 
 impl Removal {
-    fn of(workspace: &Workspace) -> Result<Self> {
+    fn of(workspace: &Workspace, discard: Option<&str>) -> Result<Self> {
         Ok(Self {
+            discard: discard.map(str::to_string),
             folder: workspace.folder.clone(),
             moved: Workspace {
                 folder: aside(&workspace.folder, REMOVING_MARK)?,
@@ -154,11 +173,11 @@ impl Removal {
         let tip = match self.unregister(repo, config) {
             Ok(Ok(tip)) => tip,
             Ok(Err(reason)) => {
-                self.undo()?;
+                self.undo(repo)?;
                 return Ok(Some(reason));
             }
             Err(error) => {
-                self.undo().with_context(|| format!("{error:#}"))?;
+                self.undo(repo).with_context(|| format!("{error:#}"))?;
                 return Err(error);
             }
         };
@@ -187,15 +206,14 @@ impl Removal {
             git_dir: self.moved.git_dir.clone(),
             meta: self.moved.meta.clone(),
         };
-        let base = resolve_commit(&repo.hub, &format!("refs/remotes/{}", here.upstream()))?
-            .with_context(|| here.missing_base())?;
-        let tip = saved::save_commits(repo, &here, &base)?;
+        let base = here.base_commit()?;
+        let mut tip = saved::save_commits(repo, &here, base.as_deref())?;
 
         std::fs::rename(&self.folder, &self.moved.folder)
             .with_context(|| format!("moving {} aside", self.folder.display()))?;
         let keep = archive::ignored_to_keep(&repo.hub, &self.moved, config)?;
         let archive = archive::prepare(repo, &self.moved, &keep)?;
-        if let Some(reason) = reason_to_keep(repo, &self.moved)? {
+        if let Some(reason) = reason_to_keep(repo, &self.moved, self.discard.is_some())? {
             return Ok(Err(reason));
         }
         let missed = match &archive {
@@ -205,6 +223,13 @@ impl Removal {
         if missed || archive::ignored_to_keep(&repo.hub, &self.moved, config)? != keep {
             return Ok(Err("files git ignores are being written there".to_string()));
         }
+        let mut set_aside = None;
+        if let Some(reason) = &self.discard {
+            tip = saved::save_commits(repo, &self.moved, base.as_deref())?;
+            let commits = discard::commits(repo, &self.moved)?;
+            discard::record(repo, &self.moved, reason, &commits)?;
+            set_aside = Some(commits);
+        }
         if let Some(archive) = &archive {
             archive.take_from(&self.moved)?;
         }
@@ -213,10 +238,16 @@ impl Removal {
         if let Some(archive) = &archive {
             println!("archived {} into {}", keep.join(", "), archive.display());
         }
+        if let Some(commits) = &set_aside {
+            print!(
+                "set aside, and cw list --discarded shows them:\n{}",
+                discard::describe(commits)
+            );
+        }
         Ok(Ok(tip))
     }
 
-    fn undo(&self) -> Result<()> {
+    fn undo(&self, repo: &Repo) -> Result<()> {
         if self.moved.folder.exists() {
             std::fs::rename(&self.moved.folder, &self.folder).with_context(|| {
                 format!(
@@ -227,6 +258,7 @@ impl Removal {
             })?;
         }
         archive::give_back(self.git_dir(), &self.folder)?;
+        discard::undo(repo, self.git_dir())?;
         for name in ["index.lock", "locked"] {
             let lock = self.git_dir().join(name);
             if is_ours(&lock) {
@@ -271,15 +303,16 @@ pub fn undo_interrupted(repo: &Repo) -> Result<()> {
         let (Some(meta), Some(folder)) = (read_meta(&git_dir)?, registered(&git_dir)) else {
             continue;
         };
-        let removal = Removal::of(&Workspace {
+        let workspace = Workspace {
             folder,
             git_dir,
             meta,
-        })?;
+        };
+        let removal = Removal::of(&workspace, None)?;
         if !removal.folder.exists() && !removal.moved.folder.exists() {
             continue;
         }
-        if let Err(error) = removal.undo() {
+        if let Err(error) = removal.undo(repo) {
             eprintln!("cw: {error:#}");
         }
     }

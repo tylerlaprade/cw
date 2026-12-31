@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::edits::Checkout;
-use crate::git::{Repo, fetch, has_commit, is_ancestor, patch_key, run_in};
+use crate::git::{Repo, fetch, has_commit, is_ancestor, log, patch_key, run_in};
 use crate::slug::slugify;
 use crate::{index, removal, saved, warm};
 use anyhow::{Context, Result, bail};
@@ -46,7 +46,7 @@ impl HeldCommit {
         Ok(Self {
             patch: patch_key(dir, commit)?,
             commit: commit.to_string(),
-            subject: run_in(dir, &["log", "-1", "--format=%s", commit])?,
+            subject: log(dir, &["-1", "--format=%s", commit])?,
         })
     }
 
@@ -138,9 +138,20 @@ impl Workspace {
         }))
     }
 
+    pub fn unlanded_log(&self, base: Option<&str>, format: &str, tips: &[&str]) -> Result<String> {
+        let landed = base.unwrap_or("--remotes=origin");
+        let unlanded = log(
+            &self.folder,
+            &[&[format], tips, &["--not", landed]].concat(),
+        )?;
+        if unlanded.is_empty() && base.is_none() {
+            return log(&self.folder, &[format, "-1", "HEAD"]);
+        }
+        Ok(unlanded)
+    }
+
     fn unlanded_revisions(&self) -> Result<String> {
-        let base = self.base_commit()?.with_context(|| self.missing_base())?;
-        run_in(&self.folder, &["rev-list", &format!("{base}..HEAD")])
+        self.unlanded_log(self.base_commit()?.as_deref(), "--format=%H", &["HEAD"])
     }
 
     fn update_meta(&mut self, change: impl FnOnce(&mut Meta)) -> Result<()> {

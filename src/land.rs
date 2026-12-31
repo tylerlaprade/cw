@@ -1,7 +1,7 @@
 use crate::cli::Outcome;
 use crate::config::Config;
 use crate::git::{
-    Repo, changes, command, fetch, is_ancestor, operation_in_progress, run_in, unresolved,
+    Repo, changes, command, fetch, is_ancestor, log, operation_in_progress, run_in, unresolved,
 };
 use crate::workspace::{self, HeldCommit, LandStep, Workspace};
 use anyhow::{Context, Result, bail};
@@ -161,9 +161,9 @@ fn replay_onto(repo: &Repo, upstream: &str, workspace: Option<&mut Workspace>) -
         println!("replayed this branch's unpushed commits onto {upstream}");
         return Ok(Outcome::Done);
     }
-    let mut listing = vec!["log", "--no-walk", "--format=  %h %s"];
+    let mut listing = vec!["--no-walk", "--format=  %h %s"];
     listing.extend(&already_there);
-    let dropped = repo.git(&listing)?;
+    let dropped = log(&repo.top, &listing)?;
     if replayed.is_empty() {
         println!(
             "{upstream} already has every commit here, so this branch moved to it:\n{dropped}"
@@ -263,13 +263,15 @@ fn replay_commit(repo: &Repo, branch_ref: &str, onto: &str, commit: &str) -> Res
 }
 
 fn picked_on(repo: &Repo, upstream: &str, old: &str) -> Result<HashSet<String>> {
-    let messages = repo.git(&[
-        "log",
-        "--format=%B",
-        "--fixed-strings",
-        &format!("--grep={PICKED_PREFIX}"),
-        &format!("{old}..{upstream}"),
-    ])?;
+    let messages = log(
+        &repo.top,
+        &[
+            "--format=%B",
+            "--fixed-strings",
+            &format!("--grep={PICKED_PREFIX}"),
+            &format!("{old}..{upstream}"),
+        ],
+    )?;
     Ok(messages
         .lines()
         .filter_map(|line| line.trim().strip_prefix(PICKED_PREFIX)?.strip_suffix(')'))
@@ -278,7 +280,7 @@ fn picked_on(repo: &Repo, upstream: &str, old: &str) -> Result<HashSet<String>> 
 }
 
 fn report_conflict(repo: &Repo, upstream: &str, commit: &str, files: &[String]) -> Result<()> {
-    let named = repo.git(&["log", "--no-walk", "--format=%h %s", commit])?;
+    let named = log(&repo.top, &["--no-walk", "--format=%h %s", commit])?;
     println!(
         "{named}\nconflicts with {upstream} in {}. The uncommitted edits and this whole commit series are unchanged. Commit the edits here, then run cw sync again; its rebase will stop here for conflict resolution.",
         files.join(", ")
@@ -501,9 +503,9 @@ fn take_turn(repo: &Repo, workspace: &Workspace) -> Result<File> {
 fn push(workspace: &mut Workspace, head: &str) -> Result<Option<Outcome>> {
     let folder = workspace.folder.clone();
     let upstream = workspace.upstream();
-    let landing = run_in(
+    let landing = log(
         &folder,
-        &["log", "--format=  %h %s", &format!("{upstream}..{head}")],
+        &["--format=  %h %s", &format!("{upstream}..{head}")],
     )?;
     let pushed = command(&folder)
         .args([

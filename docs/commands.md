@@ -15,6 +15,10 @@ cw list [--all] --json --landing
                                 omit dirty, untracked and behind when checking what remains to land
 cw remove [<name>...] [--dry-run]
                                 remove workspaces whose work has all landed and that nobody is in
+cw remove --discard <name> --because <reason> [--dry-run]
+                                remove one workspace whose commits will never land, saving them
+cw list [--all] --discarded [--json]
+                                the work that was discarded, with its reason and date
 cw cleanup [--dry-run]          remove every workspace remove would remove
 cw config                       print the effective configuration
 ```

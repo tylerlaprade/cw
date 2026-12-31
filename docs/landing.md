@@ -57,6 +57,10 @@ through rewording, rebasing and `cw sync`, and makes `cw land` refuse, naming
 them, until `cw unhold`. Run `cw hold` again to include new commits.
 `cw unhold` releases the hold, and a successful `cw land` clears it.
 
+You can hold work whose base branch has been deleted. cw then counts every
+commit that isn't on any of origin's branches as unlanded, or just the newest
+one if they all are.
+
 ## Syncing
 
 `cw sync` fast-forwards when the tree has no unpushed commits, which git does

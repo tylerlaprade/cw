@@ -72,6 +72,10 @@ pub fn run_in(dir: &Path, args: &[&str]) -> Result<String> {
     checked(args, &output)
 }
 
+pub fn log(dir: &Path, args: &[&str]) -> Result<String> {
+    run_in(dir, &[&["log", "--no-show-signature"], args].concat())
+}
+
 pub fn feed(dir: &Path, args: &[&str], input: &str) -> Result<String> {
     finish_feeding(command(dir).args(args), args, input)
 }
@@ -116,7 +120,7 @@ pub fn patch_key(dir: &Path, commit: &str) -> Result<String> {
     if let Some(id) = printed.split_whitespace().next() {
         return Ok(id.to_string());
     }
-    let author = run_in(dir, &["log", "-1", "--format=%ae %at", commit])?;
+    let author = log(dir, &["-1", "--format=%ae %at", commit])?;
     Ok(format!("empty {author}"))
 }
 
