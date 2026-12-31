@@ -1,0 +1,36 @@
+name: Clean install
+
+on:
+  workflow_dispatch:
+    inputs:
+      from:
+        description: Where to install cw from
+        type: choice
+        options: [homebrew, source]
+        default: homebrew
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - name: Get the code
+        uses: actions/checkout@v7
+      - name: Find Homebrew on Linux
+        if: ${{ runner.os == 'Linux' }}
+        run: echo /home/linuxbrew/.linuxbrew/bin >>"$GITHUB_PATH"
+      - name: Install from Homebrew
+        if: ${{ inputs.from == 'homebrew' }}
+        run: brew install tylerlaprade/tap/cw
+      - name: Install from this commit
+        if: ${{ inputs.from == 'source' }}
+        run: cargo install --path .
+      - name: Follow the README
+        run: .github/clean-install

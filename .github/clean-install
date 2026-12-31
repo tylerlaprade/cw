@@ -1,0 +1,38 @@
+#!/bin/bash
+set -euo pipefail
+
+fail() {
+  echo "$1" >&2
+  exit 1
+}
+
+scratch=$(mktemp -d)
+cd "$scratch"
+git config --global user.name Test
+git config --global user.email test@example.com
+git config --global init.defaultBranch main
+git init --quiet --bare origin.git
+git clone --quiet origin.git my-app
+cd my-app
+echo "start" >app.txt
+git add app.txt
+git commit --quiet -m "Start"
+git push --quiet origin main
+
+echo "--- Two agents each get a folder and land"
+first=$(cw new "Fix login")
+second=$(cw new "Add search")
+[[ $first == */my-app-fix-login ]] || fail "cw new made $first"
+echo "login" >"$first/login.txt"
+echo "search" >"$second/search.txt"
+(cd "$first" && cw land -m "Fix login" login.txt)
+(cd "$second" && cw land -m "Add search" search.txt)
+landed=$(git -C "$scratch/origin.git" log --format=%s main)
+[[ $landed == $'Add search\nFix login\nStart' ]] || fail "origin has: $landed"
+
+echo "--- The first one catches up and is removed"
+(cd "$first" && cw sync)
+[[ -f $first/search.txt ]] || fail "cw sync did not bring in the other agent's work"
+(cd "$first" && cw remove)
+[[ ! -e $first && -d $second ]] || fail "cw remove removed the wrong folder"
+cw list
