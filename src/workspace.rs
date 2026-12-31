@@ -1,14 +1,13 @@
-use crate::cli::Outcome;
 use crate::config::Config;
-use crate::git::{Repo, changes, fetch, has_commit, is_ancestor, patch_key, run_in};
-use crate::procs::CwdTable;
+use crate::edits::Checkout;
+use crate::git::{Repo, fetch, has_commit, is_ancestor, patch_key, run_in};
 use crate::slug::slugify;
-use crate::{archive, index, warm};
+use crate::{index, removal, saved, warm};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
-use std::os::unix::process::CommandExt;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -112,6 +111,31 @@ impl Workspace {
 
     pub fn missing_base(&self) -> String {
         format!("{} is gone", self.upstream())
+    }
+
+    pub fn checkout(&self) -> Checkout<'_> {
+        Checkout {
+            folder: &self.folder,
+            git_dir: &self.git_dir,
+        }
+    }
+
+    pub fn git(&self, args: &[&str]) -> Result<String> {
+        self.checkout().git(args)
+    }
+
+    pub fn commits_hold(&self, paths: &[PathBuf]) -> Result<bool> {
+        let base = self.base_commit()?.with_context(|| self.missing_base())?;
+        let compare = ["diff-tree", "-r", "-z", "--name-only", "--no-renames"];
+        let changed = run_in(
+            &self.folder,
+            &[&compare[..], &["--merge-base", &base, "HEAD"]].concat(),
+        )?;
+        Ok(paths.iter().all(|path| {
+            changed
+                .split('\0')
+                .any(|file| !file.is_empty() && Path::new(file).starts_with(path))
+        }))
     }
 
     fn unlanded_revisions(&self) -> Result<String> {
@@ -249,7 +273,7 @@ impl Made {
     }
 }
 
-fn read_meta(git_dir: &Path) -> Result<Option<Meta>> {
+pub fn read_meta(git_dir: &Path) -> Result<Option<Meta>> {
     let path = git_dir.join(META_FILE);
     match std::fs::read_to_string(&path) {
         Ok(text) => Ok(Some(
@@ -280,6 +304,15 @@ pub fn current(repo: &Repo) -> Result<Option<Workspace>> {
     Ok(Some(workspace))
 }
 
+pub fn registered(git_dir: &Path) -> Option<PathBuf> {
+    let pointer = std::fs::read_to_string(git_dir.join("gitdir")).ok()?;
+    let folder = git_dir.join(pointer.trim_end()).parent()?.to_path_buf();
+    if Path::new(&pointer).is_absolute() {
+        return Some(folder);
+    }
+    Some(folder.canonicalize().unwrap_or(folder))
+}
+
 pub fn all(repo: &Repo) -> Result<Vec<Workspace>> {
     let Ok(entries) = std::fs::read_dir(repo.common_dir.join("worktrees")) else {
         return Ok(Vec::new());
@@ -290,15 +323,12 @@ pub fn all(repo: &Repo) -> Result<Vec<Workspace>> {
         let Some(meta) = read_meta(&git_dir)? else {
             continue;
         };
-        let Ok(pointer) = std::fs::read_to_string(git_dir.join("gitdir")) else {
+        let Some(folder) = registered(&git_dir) else {
             continue;
         };
-        let Some(folder) = Path::new(pointer.trim_end()).parent() else {
-            continue;
-        };
-        if folder.is_dir() {
+        if folder.is_dir() && !removal::is_being_removed(&git_dir) {
             let mut workspace = Workspace {
-                folder: folder.to_path_buf(),
+                folder,
                 git_dir,
                 meta,
             };
@@ -389,14 +419,20 @@ impl Identity {
 
 const MAX_SUFFIX: u32 = 99;
 
+pub fn lock(repo: &Repo) -> Result<File> {
+    let lock = File::create(repo.common_dir.join("cw.lock"))?;
+    lock.lock().context("waiting for another cw here")?;
+    removal::undo_interrupted(repo)?;
+    Ok(lock)
+}
+
 pub fn new(repo: &Repo, name: &str, session: Option<&str>, base: Option<String>) -> Result<Made> {
     let config = Config::load_hub(repo)?;
     let slug = slugify(name);
     if slug.is_empty() {
         bail!("{name:?} has no letters or digits to name a workspace with");
     }
-    let lock = File::create(repo.common_dir.join("cw.lock"))?;
-    lock.lock().context("locking the repository for cw new")?;
+    let _turn = lock(repo)?;
     let mut live = all(repo)?;
     let owned = live.iter().position(|workspace| match session {
         Some(id) => workspace.meta.session.as_deref() == Some(id),
@@ -443,6 +479,9 @@ pub fn new(repo: &Repo, name: &str, session: Option<&str>, base: Option<String>)
         (make(repo, &config, &folder, identity, base)?, true)
     };
     finish(repo, &config, &workspace)?;
+    if created {
+        saved::announce(repo, &workspace)?;
+    }
     Ok(Made::of(&workspace, created))
 }
 
@@ -451,9 +490,7 @@ pub fn restore(folder: &Path) -> Result<Made> {
         .with_context(|| format!("cw has no record of a workspace at {}", folder.display()))?;
     let repo = Repo::discover(&entry.hub)?;
     let config = Config::load(&repo)?;
-    let lock = File::create(repo.common_dir.join("cw.lock"))?;
-    lock.lock()
-        .context("locking the repository for cw restore")?;
+    let _turn = lock(&repo)?;
     let existing = all(&repo)?
         .into_iter()
         .find(|workspace| workspace.folder == folder);
@@ -464,6 +501,9 @@ pub fn restore(folder: &Path) -> Result<Made> {
         (make(&repo, &config, folder, identity, base)?, true)
     };
     finish(&repo, &config, &workspace)?;
+    if created {
+        saved::announce(&repo, &workspace)?;
+    }
     Ok(Made::of(&workspace, created))
 }
 
@@ -519,12 +559,41 @@ fn make(
         Some(base) => base,
         None => config.base_branch(repo)?,
     };
+    let meta = Meta {
+        name,
+        slug,
+        session,
+        number: free_number(repo, config, folder)?,
+        base,
+        land_error: None,
+        land_hold: None,
+    };
+    let base = &meta.base;
     let unfinished = unfinished_git_dir(repo, folder);
-    if unfinished.is_none() {
+    if let Some(git_dir) = &unfinished {
+        if git_dir.join("locked").exists() {
+            bail!(
+                "{0} is locked, as git leaves a worktree it was stopped from finishing; if nothing in it is yours, run git worktree remove -f -f {0} and then cw new again",
+                folder.display()
+            );
+        }
+        if let Some(entry) = index::lookup(folder)? {
+            let started = match entry.base {
+                Some(started) => started,
+                None => config.base_branch(repo)?,
+            };
+            if started != *base {
+                bail!(
+                    "{} was started from origin/{started}; cannot finish it with --base {base}",
+                    folder.display()
+                );
+            }
+        }
+    } else {
         if folder.exists() {
             bail!("{} exists and is not a cw workspace", folder.display());
         }
-        if let Err(error) = fetch(&repo.hub, &base) {
+        if let Err(error) = fetch(&repo.hub, base) {
             eprintln!(
                 "cw: working from the last fetched origin/{base}, since fetching failed: {error:#}"
             );
@@ -532,10 +601,11 @@ fn make(
         if !has_commit(&repo.hub, &format!("refs/remotes/origin/{base}"))? {
             bail!("origin/{base} is gone; name the branch to start from with cw new --base");
         }
+        record(repo, config, folder, &meta)?;
         add_worktree(
             repo,
             folder,
-            &format!("{BRANCH_PREFIX}{slug}"),
+            &format!("{BRANCH_PREFIX}{}", meta.slug),
             &format!("origin/{base}"),
         )?;
     }
@@ -545,15 +615,6 @@ fn make(
             folder,
             &["rev-parse", "--path-format=absolute", "--git-dir"],
         )?),
-    };
-    let meta = Meta {
-        name,
-        slug,
-        session,
-        number: free_number(repo, config, folder)?,
-        base,
-        land_error: None,
-        land_hold: None,
     };
     write_meta(&git_dir, &meta)?;
     Ok(Workspace {
@@ -586,17 +647,20 @@ fn finish(repo: &Repo, config: &Config, workspace: &Workspace) -> Result<()> {
     exclude_injected_files(repo, config)?;
     inject_env_lines(workspace, config)?;
     allow_direnv(&workspace.folder);
+    record(repo, config, &workspace.folder, &workspace.meta)
+}
+
+fn record(repo: &Repo, config: &Config, folder: &Path, meta: &Meta) -> Result<()> {
     let default_base = config.base_branch(repo).ok();
     index::record(
-        &workspace.folder,
+        folder,
         index::Entry {
             hub: repo.hub.clone(),
-            name: workspace.meta.name.clone(),
-            slug: Some(workspace.meta.slug.clone()),
-            number: workspace.meta.number,
-            session: workspace.meta.session.clone(),
-            base: Some(workspace.meta.base.clone())
-                .filter(|base| default_base.as_ref() != Some(base)),
+            name: meta.name.clone(),
+            slug: Some(meta.slug.clone()),
+            number: meta.number,
+            session: meta.session.clone(),
+            base: Some(meta.base.clone()).filter(|base| default_base.as_ref() != Some(base)),
         },
     )
 }
@@ -678,19 +742,14 @@ fn copy_env_files(hub: &Path, folder: &Path, config: &Config) -> Result<()> {
 
 fn exclude_injected_files(repo: &Repo, config: &Config) -> Result<()> {
     let path = repo.common_dir.join("info/exclude");
-    let mut text = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut text = read_or_empty(&path)?;
     let mut changed = false;
     for inject in &config.env.inject {
         let pattern = format!("/{}", inject.file.trim_start_matches('/'));
-        if text.lines().any(|line| line == pattern) {
-            continue;
+        if let Some(longer) = with_line(&text, &pattern) {
+            text = longer;
+            changed = true;
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&pattern);
-        text.push('\n');
-        changed = true;
     }
     if changed {
         if let Some(parent) = path.parent() {
@@ -704,23 +763,60 @@ fn exclude_injected_files(repo: &Repo, config: &Config) -> Result<()> {
 fn inject_env_lines(workspace: &Workspace, config: &Config) -> Result<()> {
     for inject in &config.env.inject {
         let path = workspace.folder.join(&inject.file);
-        let line = inject
-            .line
-            .replace("{n}", &workspace.meta.number.to_string())
-            .replace("{name}", &workspace.meta.name)
-            .replace("{slug}", &workspace.meta.slug);
-        let mut text = std::fs::read_to_string(&path).unwrap_or_default();
-        if text.lines().any(|existing| existing == line) {
-            continue;
+        let text = read_or_empty(&path)?;
+        if let Some(text) = with_line(&text, &injected_line(workspace, &inject.line)) {
+            std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
         }
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&line);
-        text.push('\n');
-        std::fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
     }
     Ok(())
+}
+
+fn injected_line(workspace: &Workspace, line: &str) -> String {
+    line.replace("{n}", &workspace.meta.number.to_string())
+        .replace("{name}", &workspace.meta.name)
+        .replace("{slug}", &workspace.meta.slug)
+}
+
+fn read_or_empty(path: &Path) -> Result<Vec<u8>> {
+    match std::fs::read(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
+        read => read.with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn with_line(text: &[u8], line: &str) -> Option<Vec<u8>> {
+    let same =
+        |existing: &[u8]| existing.strip_suffix(b"\r").unwrap_or(existing) == line.as_bytes();
+    if text.split(|byte| *byte == b'\n').any(same) {
+        return None;
+    }
+    let mut longer = text.to_vec();
+    if !text.is_empty() && !text.ends_with(b"\n") {
+        longer.push(b'\n');
+    }
+    longer.extend_from_slice(line.as_bytes());
+    longer.push(b'\n');
+    Some(longer)
+}
+
+pub fn as_cw_wrote_it(hub: &Path, workspace: &Workspace, config: &Config, path: &Path) -> bool {
+    let named = |file: &String| Path::new(file) == path;
+    let copied = env_files(hub, config).iter().any(named);
+    let original = if copied {
+        std::fs::read(hub.join(path)).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let expected = config
+        .env
+        .inject
+        .iter()
+        .filter(|inject| named(&inject.file))
+        .fold(original, |text, inject| {
+            let line = injected_line(workspace, &inject.line);
+            with_line(&text, &line).unwrap_or(text)
+        });
+    std::fs::read(workspace.folder.join(path)).is_ok_and(|text| text == expected)
 }
 
 fn allow_direnv(folder: &Path) {
@@ -741,154 +837,4 @@ fn allow_direnv(folder: &Path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => eprintln!("cw: direnv allow failed: {error}"),
     }
-}
-
-pub enum Verdict {
-    Removable,
-    Keep(String),
-}
-
-pub fn verdict(workspace: &Workspace, table: &CwdTable) -> Result<Verdict> {
-    let edits = changes(&workspace.folder)?;
-    if !edits.is_empty() {
-        let files: Vec<&str> = edits.all().map(String::as_str).take(5).collect();
-        return Ok(Verdict::Keep(format!(
-            "uncommitted edits in {}",
-            files.join(", ")
-        )));
-    }
-    let Some(base) = workspace.base_commit()? else {
-        return Ok(Verdict::Keep(workspace.missing_base()));
-    };
-    let unlanded: usize = run_in(
-        &workspace.folder,
-        &["rev-list", "--count", &format!("{base}..HEAD")],
-    )?
-    .parse()?;
-    if unlanded > 0 {
-        return Ok(Verdict::Keep(format!(
-            "{unlanded} commit(s) not on {}",
-            workspace.upstream()
-        )));
-    }
-    let occupants = table.occupants(&workspace.folder);
-    if !occupants.is_empty() {
-        let who: Vec<String> = occupants
-            .iter()
-            .map(|occupant| format!("{} (pid {})", occupant.command, occupant.pid))
-            .collect();
-        return Ok(Verdict::Keep(format!("in use by {}", who.join(", "))));
-    }
-    Ok(Verdict::Removable)
-}
-
-pub fn remove(
-    repo: &Repo,
-    config: &Config,
-    workspaces: &[Workspace],
-    dry_run: bool,
-) -> Result<Outcome> {
-    let table = CwdTable::read()?;
-    let mut outcome = Outcome::Done;
-    for workspace in workspaces {
-        let folder = workspace.folder.display();
-        if let Verdict::Keep(reason) = verdict(workspace, &table)? {
-            println!("kept {folder}: {reason}");
-            outcome = Outcome::Kept;
-            continue;
-        }
-        let keep = archive::ignored_to_keep(&repo.hub, workspace, config)?;
-        if dry_run {
-            println!("would remove {folder}");
-            if !keep.is_empty() {
-                println!("  and first archive {}", keep.join(", "));
-            }
-            continue;
-        }
-        if !keep.is_empty() {
-            let archived = archive::store(repo, workspace, &keep)?;
-            println!("archived {} into {}", keep.join(", "), archived.display());
-        }
-        remove_worktree(repo, workspace)?;
-        println!("removed {folder}");
-    }
-    Ok(outcome)
-}
-
-const REMOVED_MARK: &str = ".cw-removed-";
-
-// Deleting a cloned build folder takes seconds, and a hook that runs remove
-// can be killed partway; a rename leaves no half-deleted workspace behind.
-fn remove_worktree(repo: &Repo, workspace: &Workspace) -> Result<()> {
-    let folder_name = workspace
-        .folder
-        .file_name()
-        .context("the workspace has no folder name")?
-        .to_string_lossy();
-    let doomed = workspace.folder.with_file_name(format!(
-        ".{folder_name}{REMOVED_MARK}{}",
-        std::process::id()
-    ));
-    std::fs::rename(&workspace.folder, &doomed)
-        .with_context(|| format!("moving {} aside", workspace.folder.display()))?;
-    repo.hub_git(&["worktree", "prune"])?;
-    repo.hub_git(&["branch", "--quiet", "-D", &workspace.branch()])?;
-    delete_in_background(&doomed)
-}
-
-fn delete_in_background(path: &Path) -> Result<()> {
-    let status = std::process::Command::new("sh")
-        .args(["-c", "rm -rf -- \"$1\" </dev/null >/dev/null 2>&1 &", "sh"])
-        .arg(path)
-        .process_group(0)
-        .status()
-        .context("starting the background delete")?;
-    anyhow::ensure!(
-        status.success(),
-        "the background delete exited with {status}"
-    );
-    Ok(())
-}
-
-pub fn sweep_removed(repo: &Repo) -> Result<()> {
-    let parent = repo
-        .hub
-        .parent()
-        .context("the main checkout has no parent folder")?;
-    let prefix = format!("{}-", hub_name(repo)?);
-    sweep_directory(parent, |folder| folder.starts_with(&prefix))?;
-
-    let mut names_by_parent = BTreeMap::<_, BTreeSet<_>>::new();
-    for (folder, record) in index::all()? {
-        if record.hub == repo.hub
-            && let (Some(directory), Some(name)) = (folder.parent(), folder.file_name())
-            && directory != parent
-        {
-            names_by_parent
-                .entry(directory.to_path_buf())
-                .or_default()
-                .insert(name.to_string_lossy().into_owned());
-        }
-    }
-    for (directory, names) in names_by_parent {
-        if directory.is_dir() {
-            sweep_directory(&directory, |folder| names.contains(folder))?;
-        }
-    }
-    Ok(())
-}
-
-fn sweep_directory(directory: &Path, belongs_to_repo: impl Fn(&str) -> bool) -> Result<()> {
-    for entry in std::fs::read_dir(directory)?.flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some((folder, pid)) = name
-            .strip_prefix('.')
-            .and_then(|name| name.rsplit_once(REMOVED_MARK))
-            && pid.parse::<u32>().is_ok()
-            && belongs_to_repo(folder)
-        {
-            delete_in_background(&entry.path())?;
-        }
-    }
-    Ok(())
 }

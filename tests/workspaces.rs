@@ -84,6 +84,40 @@ impl Fixture {
         command.output().unwrap()
     }
 
+    fn cw_with_git(&self, dir: &Path, args: &[&str], during: &str, script: &str) -> Output {
+        let bin = self.home.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let path = std::env::var("PATH").unwrap();
+        let shim = bin.join("git");
+        std::fs::write(
+            &shim,
+            format!(
+                "#!/bin/sh\nPATH='{path}'\nonce='{}'\ncase \"$*\" in\n*'{during}'*) if [ ! -e \"$once\" ]; then touch \"$once\"\n{script}\nfi;;\nesac\nexec git \"$@\"\n",
+                self.home.join("shim-ran").display()
+            ),
+        )
+        .unwrap();
+        set_executable(&shim, true);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_cw"));
+        command.args(args).current_dir(dir);
+        self.env(&mut command);
+        command.env("PATH", format!("{}:{path}", bin.display()));
+        let output = command.output().unwrap();
+        assert!(
+            self.home.join("shim-ran").exists(),
+            "git {during} never ran"
+        );
+        output
+    }
+
+    fn saved(&self, slug: &str) -> Vec<String> {
+        let refs = format!("refs/cw/removed/{slug}");
+        self.git(&self.hub, &["for-each-ref", "--format=%(subject)", &refs])
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
     fn new_workspace(&self, name: &str) -> PathBuf {
         let output = self.cw(&self.hub, &["new", name]);
         assert_success(&output);
@@ -565,6 +599,31 @@ fn a_conflicting_land_stops_and_continues_after_resolution() {
         ["workspace edit", "origin edit", "start"]
     );
     assert!(fixture.status(&workspace)["land_error"].is_null());
+}
+
+#[test]
+fn repeating_a_land_that_stopped_after_its_commit_lands_that_commit() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("again");
+    fixture.push_from_elsewhere("shared.txt", "one\nTWO from origin\nthree\n", "origin edit");
+    std::fs::write(
+        workspace.join("shared.txt"),
+        "one\nTWO from workspace\nthree\n",
+    )
+    .unwrap();
+    let land = ["land", "-m", "workspace edit", "shared.txt"];
+    assert_code(&fixture.cw(&workspace, &land), 1);
+    std::fs::write(workspace.join("shared.txt"), "one\nTWO from both\nthree\n").unwrap();
+    fixture.git(&workspace, &["add", "shared.txt"]);
+
+    let repeated = fixture.cw(&workspace, &land);
+    assert_success(&repeated);
+    assert!(stdout(&repeated).contains("nothing new to commit"));
+    assert_eq!(
+        fixture.origin_subjects(),
+        ["workspace edit", "origin edit", "start"]
+    );
+    assert_code(&fixture.cw(&workspace, &land), 1);
 }
 
 #[test]
@@ -1297,6 +1356,433 @@ fn remove_keeps_unlanded_or_occupied_work_and_restore_brings_it_back() {
     );
 }
 
+#[test]
+fn remove_keeps_commits_left_on_the_workspace_branch() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
+    fixture.git(&workspace, &["add", "a.txt"]);
+    fixture.git(&workspace, &["commit", "--quiet", "-m", "add a"]);
+
+    for switch in [
+        &["switch", "--quiet", "--detach", "origin/master"][..],
+        &["switch", "--quiet", "-c", "experiment", "origin/master"][..],
+    ] {
+        fixture.git(&workspace, switch);
+        let kept = fixture.cw(&fixture.hub, &["remove", "Fix login"]);
+        assert_code(&kept, 3);
+        assert!(stdout(&kept).contains("1 commit(s) on cw/fix-login not on origin/master"));
+        let cleaned = fixture.cw(&fixture.hub, &["cleanup"]);
+        assert_success(&cleaned);
+        assert!(stdout(&cleaned).contains("kept"));
+        assert!(workspace.exists());
+    }
+    let subject = ["log", "-1", "--format=%s", "cw/fix-login"];
+    assert_eq!(fixture.git(&fixture.hub, &subject), "add a");
+}
+
+#[test]
+fn a_workspace_whose_branch_was_renamed_can_still_be_removed() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    fixture.git(&workspace, &["branch", "-m", "renamed"]);
+    assert_success(&fixture.cw(&fixture.hub, &["remove", "Fix login"]));
+    assert!(!workspace.exists());
+}
+
+#[test]
+fn a_new_cut_off_partway_finishes_on_the_base_it_was_given() {
+    let fixture = Fixture::new("");
+    fixture.git(
+        &fixture.hub,
+        &["push", "--quiet", "origin", "master:refs/heads/release/v1"],
+    );
+    let killed = fixture.cw_with_git(
+        &fixture.hub,
+        &["new", "patch", "--base", "release/v1"],
+        "worktree add",
+        "git \"$@\"; kill -9 $PPID; exit",
+    );
+    assert_eq!(killed.status.code(), None);
+
+    let refused = fixture.cw(&fixture.hub, &["new", "patch", "--base", "master"]);
+    assert_code(&refused, 2);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("started from origin/release/v1"));
+
+    let workspace = fixture.new_workspace("patch");
+    assert_eq!(fixture.status(&workspace)["base"], "release/v1");
+}
+
+#[test]
+fn a_worktree_git_never_finished_is_not_taken_for_a_workspace() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Half");
+    let git_dir = git_dir_of(&fixture, &workspace);
+    std::fs::remove_file(git_dir.join("cw.json")).unwrap();
+    std::fs::write(git_dir.join("locked"), "initializing").unwrap();
+    let refused = fixture.cw(&fixture.hub, &["new", "Half"]);
+    assert_code(&refused, 2);
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("is locked"));
+    assert!(workspace.exists());
+}
+
+fn git_dir_of(fixture: &Fixture, workspace: &Path) -> PathBuf {
+    let args = ["rev-parse", "--path-format=absolute", "--git-dir"];
+    PathBuf::from(fixture.git(workspace, &args))
+}
+
+#[test]
+fn remove_saves_commits_that_only_the_reflog_remembers() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    fixture.git(&workspace, &["switch", "--quiet", "--detach"]);
+    commit_file(&fixture, &workspace, "a.txt", "a\n", "tried first");
+    commit_file(&fixture, &workspace, "a.txt", "b\n", "tried second");
+    fixture.git(&workspace, &["switch", "--quiet", "cw/fix-login"]);
+
+    assert_success(&fixture.cw(&fixture.hub, &["remove", "Fix login"]));
+    assert!(!workspace.exists());
+    assert_eq!(fixture.saved("fix-login"), ["tried second"]);
+
+    for args in [
+        &["restore", &*workspace.to_string_lossy()][..],
+        &["new", "Fix login"][..],
+    ] {
+        let made = fixture.cw(&fixture.hub, args);
+        assert_success(&made);
+        let said = String::from_utf8_lossy(&made.stderr).to_string();
+        assert!(said.contains("refs/cw/removed/fix-login") && said.contains("tried second"));
+        assert_success(&fixture.cw(&fixture.hub, &["remove", "Fix login"]));
+    }
+    assert_eq!(fixture.saved("fix-login"), ["tried second"]);
+}
+
+#[test]
+fn remove_saves_nothing_when_every_commit_is_on_the_base() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    std::fs::write(workspace.join("a.txt"), "a\n").unwrap();
+    assert_success(&fixture.cw(&workspace, &["land", "-m", "add a", "a.txt"]));
+    assert_success(&fixture.cw(&workspace, &["remove"]));
+    assert_eq!(fixture.saved("fix-login"), Vec::<String>::new());
+}
+
+#[test]
+fn work_that_starts_while_remove_runs_is_kept() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    std::fs::write(workspace.join("notes.log"), "mine\n").unwrap();
+    let committed = fixture.home.join("committed");
+    let script = format!(
+        "cd '{}' || exit 9\ngit commit --quiet --allow-empty -m late && touch '{}'\necho late > shared.txt\ncd - >/dev/null",
+        fixture
+            .hub
+            .with_file_name(".Hub-fix-login.cw-removing")
+            .display(),
+        committed.display()
+    );
+    let output = fixture.cw_with_git(
+        &fixture.hub,
+        &["remove", "Fix login"],
+        "ls-files --others",
+        &script,
+    );
+    assert_code(&output, 3);
+    assert!(!committed.exists());
+    assert!(stdout(&output).contains("uncommitted edits in shared.txt"));
+    let read = |file: &str| std::fs::read_to_string(workspace.join(file)).unwrap();
+    assert_eq!(read("shared.txt"), "late\n");
+    assert_eq!(read("notes.log"), "mine\n");
+    commit_file(&fixture, &workspace, "a.txt", "a\n", "still works");
+}
+
+#[test]
+fn a_branch_that_moves_while_remove_runs_stays() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    let script = format!(
+        "git -C '{}' update-ref refs/heads/cw/fix-login \"$(git -C '{0}' commit-tree -m late -p origin/master 'origin/master^{{tree}}')\"",
+        fixture.hub.display()
+    );
+    let output = fixture.cw_with_git(
+        &fixture.hub,
+        &["remove", "Fix login"],
+        "worktree remove",
+        &script,
+    );
+    assert_success(&output);
+    assert!(!workspace.exists());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("kept the branch cw/fix-login"));
+    let subject = ["log", "-1", "--format=%s", "cw/fix-login"];
+    assert_eq!(fixture.git(&fixture.hub, &subject), "late");
+}
+
+#[test]
+fn a_remove_killed_partway_leaves_the_workspace_whole() {
+    for during in [
+        "rev-parse HEAD",
+        "ls-files --others",
+        "ls-files -s",
+        "worktree remove",
+    ] {
+        let fixture = Fixture::new("");
+        let workspace = fixture.new_workspace("Fix login");
+        fixture.git(&workspace, &["switch", "--quiet", "--detach"]);
+        commit_file(&fixture, &workspace, "a.txt", "a\n", "tried this");
+        let tried = fixture.git(&workspace, &["rev-parse", "HEAD"]);
+        fixture.git(&workspace, &["switch", "--quiet", "cw/fix-login"]);
+        std::fs::create_dir(workspace.join("sub")).unwrap();
+        std::fs::write(workspace.join("sub/notes.log"), "mine\n").unwrap();
+        let removing = git_dir_of(&fixture, &workspace).join("locked");
+        let killed = fixture.cw_with_git(
+            &fixture.hub,
+            &["remove", "Fix login"],
+            during,
+            &format!(
+                "if [ -e '{}' ]; then kill -9 $PPID; exit; else rm \"$once\"; fi",
+                removing.display()
+            ),
+        );
+        assert_eq!(killed.status.code(), None, "{during}");
+
+        fixture.git(&fixture.hub, &["worktree", "prune", "--expire", "now"]);
+        let again = fixture.cw(&fixture.hub, &["new", "Fix login", "--json"]);
+        assert_success(&again);
+        let made: Value = serde_json::from_str(&stdout(&again)).unwrap();
+        assert_eq!(made["created"], false, "{during}");
+        let notes = std::fs::read_to_string(workspace.join("sub/notes.log")).unwrap();
+        assert_eq!(notes, "mine\n", "{during}");
+        let remembered = fixture.git(&workspace, &["rev-list", "--walk-reflogs", "HEAD", "--"]);
+        assert!(remembered.contains(&tried), "{during}");
+        commit_file(&fixture, &workspace, "b.txt", "b\n", "still works");
+    }
+}
+
+#[test]
+fn a_prune_while_remove_runs_changes_nothing() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    fixture.git(&workspace, &["switch", "--quiet", "--detach"]);
+    commit_file(&fixture, &workspace, "a.txt", "a\n", "tried this");
+    fixture.git(&workspace, &["switch", "--quiet", "cw/fix-login"]);
+    let script = format!(
+        "git -C '{}' worktree prune --expire now",
+        fixture.hub.display()
+    );
+    let args = ["remove", "Fix login"];
+    let output = fixture.cw_with_git(&fixture.hub, &args, "ls-files --others", &script);
+    assert_success(&output);
+    assert_eq!(fixture.saved("fix-login"), ["tried this"]);
+}
+
+#[test]
+fn a_folder_made_in_its_place_while_remove_runs_hides_nothing() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    let aside = workspace.with_file_name(".Hub-fix-login.cw-removing");
+    let script = format!("mkdir '{0}'; echo new > '{0}/new.txt'", workspace.display());
+    let args = ["remove", "Fix login"];
+    let output = fixture.cw_with_git(&fixture.hub, &args, "ls-files --others", &script);
+    assert_code(&output, 2);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("made again"));
+
+    let blocked = fixture.cw(&fixture.hub, &["new", "Fix login"]);
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("made again"));
+    assert_ne!(PathBuf::from(stdout(&blocked).trim()), workspace);
+    assert!(aside.is_dir());
+
+    std::fs::rename(&workspace, fixture.home.join("new")).unwrap();
+    assert_success(&fixture.cw(&fixture.hub, &["new", "other"]));
+    assert!(!aside.exists());
+    commit_file(&fixture, &workspace, "a.txt", "a\n", "still works");
+}
+
+#[test]
+fn remove_keeps_a_workspace_with_another_worktree_inside() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    std::fs::write(fixture.hub.join(".git/info/exclude"), "inner\n").unwrap();
+    let args = ["worktree", "add", "--quiet", "--detach", "inner"];
+    fixture.git(&workspace, &args);
+    commit_file(&fixture, &workspace.join("inner"), "a.txt", "a\n", "inside");
+    let kept = fixture.cw(&fixture.hub, &["remove", "Fix login"]);
+    assert_code(&kept, 3);
+    assert!(stdout(&kept).contains("another worktree is inside it"));
+}
+
+#[test]
+fn an_ignored_file_made_while_remove_runs_is_kept() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    std::fs::write(workspace.join("notes.log"), "mine\n").unwrap();
+    let aside = workspace.with_file_name(".Hub-fix-login.cw-removing");
+    let script = format!(
+        "if [ -d '{0}' ]; then echo late > '{0}/late.log'; else rm \"$once\"; fi",
+        aside.display()
+    );
+    let args = ["remove", "Fix login"];
+    let output = fixture.cw_with_git(&fixture.hub, &args, "ls-files -s", &script);
+    assert_code(&output, 3);
+    let read = |file: &str| std::fs::read_to_string(workspace.join(file)).unwrap();
+    assert_eq!(read("late.log"), "late\n");
+    assert_eq!(read("notes.log"), "mine\n");
+}
+
+#[test]
+fn remove_works_beside_a_file_named_head() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    std::fs::write(workspace.join("HEAD"), "mine\n").unwrap();
+    assert_success(&fixture.cw(&workspace, &["land", "-m", "add HEAD", "HEAD"]));
+    assert_success(&fixture.cw(&workspace, &["remove"]));
+    assert!(!workspace.exists());
+}
+
+#[test]
+fn remove_leaves_a_branch_the_main_checkout_is_on() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    fixture.git(&workspace, &["switch", "--quiet", "--detach"]);
+    fixture.git(&fixture.hub, &["switch", "--quiet", "cw/fix-login"]);
+    let removed = fixture.cw(&fixture.hub, &["remove", "Fix login"]);
+    assert_success(&removed);
+    assert!(String::from_utf8_lossy(&removed.stderr).contains("checked out in"));
+    assert_ne!(fixture.git(&fixture.hub, &["rev-parse", "HEAD"]), "");
+}
+
+#[test]
+fn remove_leaves_a_worktree_on_an_absent_disk_registered() {
+    let fixture = Fixture::new("");
+    let elsewhere = fixture.home.join("disk");
+    let args = ["worktree", "add", "--quiet", "--detach"];
+    fixture.git(
+        &fixture.hub,
+        &[&args[..], &[&elsewhere.to_string_lossy()]].concat(),
+    );
+    commit_file(&fixture, &elsewhere, "a.txt", "a\n", "only there");
+    let ejected = fixture.home.join("ejected");
+    std::fs::rename(&elsewhere, &ejected).unwrap();
+
+    fixture.new_workspace("Fix login");
+    assert_success(&fixture.cw(&fixture.hub, &["remove", "Fix login"]));
+    assert_success(&fixture.cw(&fixture.hub, &["cleanup"]));
+
+    std::fs::rename(&ejected, &elsewhere).unwrap();
+    let subject = ["log", "-1", "--format=%s"];
+    assert_eq!(fixture.git(&elsewhere, &subject), "only there");
+}
+
+#[test]
+fn remove_sees_edits_git_was_told_to_overlook() {
+    for flag in ["--assume-unchanged", "--skip-worktree"] {
+        let fixture = Fixture::new("");
+        let workspace = fixture.new_workspace("Fix login");
+        fixture.git(&workspace, &["update-index", flag, "shared.txt"]);
+        assert_success(&fixture.cw(&fixture.hub, &["remove", "Fix login", "--dry-run"]));
+        std::fs::write(workspace.join("shared.txt"), "mine\n").unwrap();
+        let kept = fixture.cw(&fixture.hub, &["remove", "Fix login"]);
+        assert_code(&kept, 3);
+        assert!(stdout(&kept).contains("uncommitted edits in shared.txt"));
+    }
+}
+
+#[test]
+fn remove_keeps_a_locked_workspace_and_one_in_the_middle_of_a_merge() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("Fix login");
+    fixture.git(&workspace, &["worktree", "lock", "."]);
+    let kept = fixture.cw(&fixture.hub, &["remove", "Fix login"]);
+    assert_code(&kept, 3);
+    assert!(stdout(&kept).contains("locked"));
+    fixture.git(&workspace, &["worktree", "unlock", "."]);
+
+    let head = fixture.git(&workspace, &["rev-parse", "HEAD"]);
+    let git_dir = git_dir_of(&fixture, &workspace);
+    std::fs::write(git_dir.join("MERGE_HEAD"), format!("{head}\n")).unwrap();
+    let kept = fixture.cw(&fixture.hub, &["remove", "Fix login"]);
+    assert_code(&kept, 3);
+    assert!(stdout(&kept).contains("a merge is in progress"));
+}
+
+#[test]
+fn remove_keeps_a_submodule_commit_no_remote_has() {
+    let fixture = Fixture::new("");
+    let allow = ["-c", "protocol.file.allow=always", "submodule"];
+    let origin = fixture.origin.to_string_lossy().to_string();
+    let add = ["add", "--quiet", "-b", "master", &origin, "lib"];
+    fixture.git(&fixture.hub, &[&allow[..], &add].concat());
+    fixture.git(&fixture.hub, &["commit", "--quiet", "-m", "add lib"]);
+    fixture.git(&fixture.hub, &["push", "--quiet", "origin", "master"]);
+    let workspace = fixture.new_workspace("Fix login");
+    let update = ["update", "--quiet", "--init"];
+    fixture.git(&workspace, &[&allow[..], &update].concat());
+    let lib = workspace.join("lib");
+    let pinned = fixture.git(&lib, &["rev-parse", "HEAD"]);
+    commit_file(&fixture, &lib, "a.txt", "a\n", "only in lib");
+    fixture.git(&lib, &["switch", "--quiet", "--detach", &pinned]);
+
+    let kept = fixture.cw(&fixture.hub, &["remove", "Fix login"]);
+    assert_code(&kept, 3);
+    assert!(stdout(&kept).contains("commits in the submodule lib"));
+
+    fixture.git(
+        &lib,
+        &["push", "--quiet", "origin", "HEAD@{1}:refs/heads/lib"],
+    );
+    std::fs::write(lib.join("notes.txt"), "mine\n").unwrap();
+    let kept = fixture.cw(&fixture.hub, &["remove", "Fix login"]);
+    assert_code(&kept, 3);
+    assert!(stdout(&kept).contains("in the submodule lib, uncommitted edits in notes.txt"));
+    std::fs::remove_file(lib.join("notes.txt")).unwrap();
+    assert_success(&fixture.cw(&fixture.hub, &["remove", "Fix login"]));
+}
+
+#[test]
+fn land_refuses_a_path_that_is_in_none_of_the_commits_waiting() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("typo");
+    commit_file(&fixture, &workspace, "a.txt", "a\n", "add a");
+    let refused = fixture.cw(&workspace, &["land", "-m", "add b", "b.txt"]);
+    assert_code(&refused, 2);
+    assert_eq!(fixture.origin_subjects(), ["start"]);
+    assert_success(&fixture.cw(&workspace, &["land", "-m", "add a", "a.txt"]));
+    assert_eq!(fixture.origin_subjects(), ["add a", "start"]);
+}
+
+#[test]
+fn files_cw_adds_a_line_to_keep_bytes_that_are_not_utf8() {
+    let fixture = Fixture::new(PORTS);
+    let exclude = fixture.hub.join(".git/info/exclude");
+    std::fs::write(&exclude, b"caf\xe9.txt\n").unwrap();
+    std::fs::write(fixture.hub.join(".envrc.local"), b"NAME=caf\xe9\n").unwrap();
+    let workspace = fixture.new_workspace("Fix login");
+    assert!(
+        std::fs::read(&exclude)
+            .unwrap()
+            .starts_with(b"caf\xe9.txt\n")
+    );
+    std::fs::write(workspace.join(".envrc.local"), b"NAME=caf\xe9\n").unwrap();
+    fixture.new_workspace("Fix login");
+    assert_eq!(
+        std::fs::read(workspace.join(".envrc.local")).unwrap(),
+        b"NAME=caf\xe9\nexport WS_OFFSET=1\n"
+    );
+}
+
+#[test]
+fn a_new_with_no_number_left_leaves_nothing_behind() {
+    let fixture = Fixture::new("[workspace]\nmax_count = 1\n");
+    fixture.new_workspace("First");
+    let refused = fixture.cw(&fixture.hub, &["new", "Second"]);
+    assert_code(&refused, 2);
+    let worktrees = fixture.git(&fixture.hub, &["worktree", "list", "--porcelain"]);
+    assert!(!worktrees.contains("second"));
+    assert_eq!(
+        fixture.git(&fixture.hub, &["branch", "--list", "cw/second"]),
+        ""
+    );
+}
+
 fn wait_until_gone(path: &Path) -> bool {
     for _ in 0..100 {
         if !path.exists() {
@@ -1397,6 +1883,54 @@ fn removal_archives_ignored_files_except_rebuildable_ones() {
 
     assert_success(&fixture.cw(&kept_copy, &["remove"]));
     assert!(!fixture.home.join("state/cw/archive/Hub-kept-copy").exists());
+}
+
+#[test]
+fn removal_archives_an_injected_file_only_when_it_was_edited() {
+    let inject = "[[env.inject]]\nfile = \".env.local\"\nline = \"PORT={n}\"\n";
+    let fixture = Fixture::new(inject);
+    std::fs::write(fixture.hub.join(".env.local"), "SECRET=1").unwrap();
+    let untouched = fixture.new_workspace("untouched");
+    let edited = fixture.new_workspace("edited");
+    let with_edit = "SECRET=1\nPORT=2\nDEBUG=1\n";
+    assert_eq!(
+        std::fs::read_to_string(edited.join(".env.local")).unwrap(),
+        "SECRET=1\nPORT=2\n"
+    );
+    std::fs::write(edited.join(".env.local"), with_edit).unwrap();
+
+    let removed = fixture.cw(&fixture.hub, &["remove", "untouched"]);
+    assert_success(&removed);
+    assert!(!untouched.exists());
+    assert!(
+        !stdout(&removed).contains("archived"),
+        "{}",
+        stdout(&removed)
+    );
+
+    assert_success(&fixture.cw(&fixture.hub, &["remove", "edited"]));
+    let archive = fixture.home.join("state/cw/archive/Hub-edited");
+    let stamp = std::fs::read_dir(archive).unwrap().next().unwrap().unwrap();
+    assert_eq!(
+        std::fs::read_to_string(stamp.path().join(".env.local")).unwrap(),
+        with_edit
+    );
+}
+
+#[test]
+fn restore_reads_a_relative_folder_from_the_one_named_with_c() {
+    let fixture = Fixture::new("");
+    let workspace = fixture.new_workspace("relative");
+    assert_success(&fixture.cw(&workspace, &["remove"]));
+    let parent = workspace.parent().unwrap().to_string_lossy().into_owned();
+    let folder = workspace
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let restored = fixture.cw(&fixture.home, &["-C", &parent, "restore", &folder]);
+    assert_success(&restored);
+    assert_eq!(stdout(&restored).trim(), workspace.to_string_lossy());
 }
 
 #[test]

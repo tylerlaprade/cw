@@ -49,8 +49,8 @@ cw remove    # delete this workspace
 ```
 
 `cw remove` keeps the workspace if it has uncommitted edits, commits that
-haven't landed, or a program still running in it. Programs you started from the
-shell where you run `cw remove` don't count.
+haven't landed, or a program still running in it. When an agent removes its own
+workspace, the agent and the programs it started don't count.
 
 To have your agents land their own work, tell them in `AGENTS.md` or
 `CLAUDE.md`: "Commit with `cw land -m <message> <paths>`."

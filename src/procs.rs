@@ -2,7 +2,17 @@ use anyhow::Result;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const SHELLS: [&str; 4] = ["zsh", "bash", "sh", "fish"];
+const TERMINALS: [&str; 9] = [
+    "zsh",
+    "bash",
+    "sh",
+    "fish",
+    "tmux",
+    "tmux: server",
+    "tmux: client",
+    "screen",
+    "zellij",
+];
 
 pub struct Occupant {
     pub pid: u32,
@@ -40,11 +50,12 @@ impl CwdTable {
                 .and_then(|process| process.cwd.as_ref())
                 .is_some_and(|cwd| cwd.starts_with(&folder))
         };
-        let own = self.own_processes(self.ancestors.iter().rev().find(|pid| inside(pid)));
+        let session = |pid: &&u32| inside(pid) && !self.is_terminal(**pid);
+        let own = self.own_processes(self.ancestors.iter().rev().find(session));
         let mut occupants: Vec<Occupant> = self
             .processes
             .iter()
-            .filter(|(pid, _)| inside(pid) && !own.contains(pid) && !self.idle_shell(**pid))
+            .filter(|(pid, _)| inside(pid) && !own.contains(pid) && !self.idle_terminal(**pid))
             .map(|(pid, process)| Occupant {
                 pid: *pid,
                 command: process.command.clone(),
@@ -54,8 +65,6 @@ impl CwdTable {
         occupants
     }
 
-    // When cw runs inside the folder, as a session's own hook does, everything under the
-    // session's outermost process there (its shell, the agent and the agent's helpers) is its own.
     fn own_processes(&self, root: Option<&u32>) -> HashSet<u32> {
         let mut own: HashSet<u32> = self.ancestors.iter().copied().collect();
         if let Some(&root) = root {
@@ -84,12 +93,16 @@ impl CwdTable {
 
     // A shell left open in a finished session's tab, with only its prompt worker
     // under it, is nobody working there.
-    fn idle_shell(&self, pid: u32) -> bool {
-        self.subtree(pid).iter().all(|member| {
-            self.processes
-                .get(member)
-                .is_some_and(|process| SHELLS.contains(&process.command.trim_start_matches('-')))
-        })
+    fn idle_terminal(&self, pid: u32) -> bool {
+        self.subtree(pid)
+            .iter()
+            .all(|member| self.is_terminal(*member))
+    }
+
+    fn is_terminal(&self, pid: u32) -> bool {
+        self.processes
+            .get(&pid)
+            .is_some_and(|process| TERMINALS.contains(&process.command.trim_start_matches('-')))
     }
 }
 
@@ -259,6 +272,44 @@ mod tests {
         let table = table_seen_from(12, &[]);
         assert_eq!(table.ancestors, [12, 11, 10, 9]);
         assert_eq!(occupant_pids(&table), [13]);
+    }
+
+    #[test]
+    fn a_job_left_running_by_the_shell_that_removes_is_an_occupant() {
+        let removing = [
+            (11, 1, "gone", "/elsewhere"),
+            (18, 10, "node", "/work/ws"),
+            (19, 10, "cw", "/work/ws"),
+        ];
+        assert_eq!(occupant_pids(&table_seen_from(19, &removing)), [13, 15, 18]);
+    }
+
+    #[test]
+    fn another_pane_of_a_tmux_started_in_the_folder_is_an_occupant() {
+        for server in ["tmux", "tmux: server"] {
+            let panes = [
+                (30, 1, server, "/work/ws"),
+                (31, 30, "zsh", "/work/ws"),
+                (32, 31, "cw", "/work/ws"),
+                (33, 30, "zsh", "/work/ws"),
+                (34, 33, "claude", "/work/ws"),
+            ];
+            assert_eq!(
+                occupant_pids(&table_seen_from(32, &panes)),
+                [10, 11, 13, 15, 33, 34]
+            );
+        }
+    }
+
+    #[test]
+    fn a_tmux_with_only_prompts_in_it_occupies_nothing() {
+        let detached = [
+            (11, 1, "gone", "/elsewhere"),
+            (30, 1, "tmux", "/work/ws"),
+            (31, 30, "zsh", "/work/ws"),
+            (32, 10, "tmux", "/work/ws"),
+        ];
+        assert_eq!(occupant_pids(&table_seen_from(20, &detached)), [13, 15]);
     }
 
     #[test]

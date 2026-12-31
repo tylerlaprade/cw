@@ -366,8 +366,12 @@ pub fn land(repo: &Repo, commit: &Commit) -> Result<Outcome> {
         );
         return Ok(Outcome::Failed);
     }
-    if !commit.paths.is_empty() && !make_commit(&folder, commit)? {
-        return Ok(Outcome::Failed);
+    if !commit.paths.is_empty() {
+        if edits.is_empty() && workspace.commits_hold(&named)? {
+            println!("nothing new to commit; landing the commits already here");
+        } else if !make_commit(&folder, commit)? {
+            return Ok(Outcome::Failed);
+        }
     }
     let Some(mut base) = fetch_base(&mut workspace)? else {
         return Ok(Outcome::Failed);

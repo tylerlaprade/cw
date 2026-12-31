@@ -20,7 +20,7 @@ mod tests {
     #[test]
     fn session_names_become_folder_safe() {
         assert_eq!(slugify("Lobby design"), "lobby-design");
-        assert_eq!(slugify("Queen › Conway trailer"), "queen-conway-trailer");
+        assert_eq!(slugify("Backend › Login page"), "backend-login-page");
         assert_eq!(slugify("  --QG upgrades!! "), "qg-upgrades");
         assert_eq!(slugify("›"), "");
     }

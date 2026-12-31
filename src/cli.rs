@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::git::Repo;
-use crate::{land, status, workspace};
+use crate::{land, removal, status, workspace};
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
@@ -125,7 +125,7 @@ pub fn run(cli: Cli) -> Result<Outcome> {
             Ok(Outcome::Done)
         }
         Command::Restore { folder, json } => {
-            print_made(&workspace::restore(&cwd.join(folder))?, json)?;
+            print_made(&workspace::restore(&start.join(folder))?, json)?;
             Ok(Outcome::Done)
         }
         Command::Status { json } => {
@@ -191,16 +191,17 @@ pub fn run(cli: Cli) -> Result<Outcome> {
         }
         Command::Remove { names, dry_run } => {
             let repo = Repo::discover(&start)?;
+            let _turn = workspace::lock(&repo)?;
             let targets = workspace::targets(&repo, &names)?;
-            workspace::remove(&repo, &Config::load(&repo)?, &targets, dry_run)
+            removal::remove(&repo, &Config::load(&repo)?, &targets, dry_run)
         }
         Command::Cleanup { dry_run } => {
             let repo = Repo::discover(&start)?;
+            let _turn = workspace::lock(&repo)?;
             let targets = workspace::all(&repo)?;
-            workspace::remove(&repo, &Config::load(&repo)?, &targets, dry_run)?;
+            removal::remove(&repo, &Config::load(&repo)?, &targets, dry_run)?;
             if !dry_run {
-                repo.hub_git(&["worktree", "prune"])?;
-                workspace::sweep_removed(&repo)?;
+                removal::sweep_removed(&repo)?;
             }
             Ok(Outcome::Done)
         }

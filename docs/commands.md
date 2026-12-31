@@ -19,7 +19,6 @@ cw cleanup [--dry-run]          remove every workspace remove would remove
 cw config                       print the effective configuration
 ```
 
-`-C <dir>` runs any command as if cw started there, as with git. The folder you
-give `cw restore` is the exception: it's read from where you are. Exit codes:
+`-C <dir>` runs any command as if cw started there, as with git. Exit codes:
 0 done, 1 a land or sync that failed, 2 a usage or setup error, 3 a workspace
 that remove kept.

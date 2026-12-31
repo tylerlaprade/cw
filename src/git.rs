@@ -72,6 +72,26 @@ pub fn run_in(dir: &Path, args: &[&str]) -> Result<String> {
     checked(args, &output)
 }
 
+pub fn feed(dir: &Path, args: &[&str], input: &str) -> Result<String> {
+    finish_feeding(command(dir).args(args), args, input)
+}
+
+pub fn finish_feeding(command: &mut Command, args: &[&str], input: &str) -> Result<String> {
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("starting git")?;
+    child
+        .stdin
+        .take()
+        .context("git has no input")?
+        .write_all(input.as_bytes())
+        .with_context(|| format!("feeding git {}", args.join(" ")))?;
+    checked(args, &child.wait_with_output().context("running git")?)
+}
+
 pub fn checked(args: &[&str], output: &Output) -> Result<String> {
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout)
@@ -92,23 +112,7 @@ pub fn patch_key(dir: &Path, commit: &str) -> Result<String> {
         .output()
         .context("starting git")?;
     let diff = checked(&["diff-tree", "-p", commit], &diff)?;
-    let mut child = command(dir)
-        .args(["patch-id", "--stable"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .context("starting git patch-id")?;
-    child
-        .stdin
-        .take()
-        .context("git patch-id has no input")?
-        .write_all(diff.as_bytes())
-        .context("feeding git patch-id")?;
-    let printed = checked(
-        &["patch-id", "--stable"],
-        &child.wait_with_output().context("running git patch-id")?,
-    )?;
+    let printed = feed(dir, &["patch-id", "--stable"], &diff)?;
     if let Some(id) = printed.split_whitespace().next() {
         return Ok(id.to_string());
     }
@@ -197,7 +201,7 @@ pub fn changes(dir: &Path) -> Result<Changes> {
     Ok(parse_status(&String::from_utf8_lossy(&output.stdout)))
 }
 
-fn parse_status(porcelain: &str) -> Changes {
+pub fn parse_status(porcelain: &str) -> Changes {
     let mut changes = Changes::default();
     let mut entries = porcelain.split('\0').filter(|entry| !entry.is_empty());
     while let Some(entry) = entries.next() {

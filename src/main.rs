@@ -1,10 +1,13 @@
 mod archive;
 mod cli;
 mod config;
+mod edits;
 mod git;
 mod index;
 mod land;
 mod procs;
+mod removal;
+mod saved;
 mod slug;
 mod status;
 mod sync_rebase;

@@ -48,18 +48,41 @@ starts from that same base. `cw new` can name a new one then.
 
 ## Removing one
 
-`cw remove` keeps a workspace with uncommitted edits, unlanded commits, or a
-process working inside it, and says which. Run from inside the workspace, as
-a session's own exit hook runs it, the session's processes don't count; a
-shell left idle in a finished session's tab never counts, if the shell is zsh, bash, sh or fish. It reads every
-process from the kernel, root's included, so a shell running something
-another user owns still counts.
+`cw remove` never loses a commit. Before it deletes a workspace, it saves every
+commit made there that `origin/<base>` doesn't have, including ones you amended
+or left behind on a detached HEAD, under `refs/cw/removed/<workspace>/`. When
+you make the workspace again, `cw new` and `cw restore` list what was saved.
+`git cherry-pick <commit>` brings one back. cw never deletes these refs. When
+you no longer want one, `git update-ref -d refs/cw/removed/<workspace>/<commit>`
+does.
 
-Before it removes a workspace, `cw remove` moves the files git ignores into
+It keeps the whole workspace, and says why, when there are:
+
+- uncommitted edits, even in files you told git to overlook with
+  `--assume-unchanged` or `--skip-worktree`
+- commits that haven't landed, on what's checked out or on the workspace's own
+  branch
+- commits in a submodule that no remote has
+- another worktree of the same repository inside it
+- a merge, rebase or cherry-pick in progress, or a `git worktree lock`
+- programs running inside it
+
+If any of that starts while `cw remove` is running, it puts the workspace back.
+If `cw remove` itself is killed, the next `cw new`, `cw restore`, `cw remove` or
+`cw cleanup` in the project does.
+
+When an agent runs it from inside the workspace, as its own exit hook does, the
+agent and the programs it started don't count; a server you left running from
+your shell does. So does a program in another tmux, screen or Zellij pane, even
+one started inside the workspace. A shell (zsh, bash, sh or fish) or one of
+those three left idle in a finished session's tab never counts. On a Mac, cw
+sees every user's programs, root's included. On Linux it sees only yours, unless
+you run it as root.
+
+It also moves the files git ignores into
 `~/.local/state/cw/archive/<folder>/<UTC time>/` and prints where: logs,
 notes, a local database, anything a session made that git doesn't track.
-It skips only what can be made again: the `[warm] clone` paths, files cw
-wrote (including any edits you made to a file named in `[[env.inject]]`), env
-files still identical to the main checkout's, and the paths in
+It skips only what can be made again: the `[warm] clone` paths, env files and
+`[[env.inject]]` files you haven't edited, and the paths in
 `[remove] rebuildable`. Then it deletes the worktree and its branch, never
 anything outside them.
